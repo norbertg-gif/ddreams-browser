@@ -442,6 +442,7 @@ pub fn get_folder_children(
                 .collect());
         }
     }
+    let top_level = parent_id.is_none() && parent_ids.is_none();
     let mut rows = db::folders_page(&state.0, parent_id, parent_ids, 0, 500).map_err(|e| e.to_string())?;
     let mut volumes = std::collections::HashMap::new();
     let mut live = Vec::new();
@@ -468,6 +469,9 @@ pub fn get_folder_children(
                 live.push(folder)
             }
         }
+    }
+    if top_level {
+        add_uncatalogued_drives(&listing.0, &mut live)?;
     }
     Ok(live
         .into_iter()
@@ -599,4 +603,58 @@ pub fn set_folder_rule(
     }
     let _ = listing.0.invalidate_path(&path);
     Ok(count)
+}
+
+/// Drive letters Windows reports as mounted local, removable, network or RAM-disk volumes.
+#[cfg(windows)]
+fn mounted_drives() -> Vec<String> {
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    use windows::core::PCWSTR;
+    // GetDriveTypeW: 2 removable, 3 fixed, 4 network, 6 RAM disk; optical and unknown drives are skipped.
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u32)
+        .filter(|bit| mask & (1 << bit) != 0)
+        .map(|bit| format!("{}:\\", (b'A' + bit as u8) as char))
+        .filter(|root| {
+            let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+            matches!(unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) }, 2 | 3 | 4 | 6)
+        })
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn mounted_drives() -> Vec<String> {
+    Vec::new()
+}
+
+/// The folder tree's top level lists catalogue roots that hold photos. Drives without catalogued
+/// photos are added so they can still be browsed (for example after a whole drive was excluded).
+fn add_uncatalogued_drives(listing: &crate::listing::ListingService, live: &mut Vec<db::Folder>) -> Result<(), String> {
+    let is_drive = |name: &str| name.len() == 2 && name.ends_with(':');
+    let present: std::collections::HashSet<String> = live
+        .iter()
+        .filter(|f| is_drive(&f.name))
+        .map(|f| f.name.to_uppercase())
+        .collect();
+    let mut added = Vec::new();
+    for root in mounted_drives() {
+        let label = root.trim_end_matches('\\').to_string();
+        if present.contains(&label.to_uppercase()) || !Path::new(&root).is_dir() {
+            continue;
+        }
+        if let Some(mut folder) = listing.resolve_folder(&root)? {
+            folder.name = label;
+            folder.parent_id = None;
+            added.push(folder);
+        }
+    }
+    if added.is_empty() {
+        return Ok(());
+    }
+    // Drives stay sorted by letter; virtual nodes (connected devices) keep their place after them.
+    let split = live.iter().position(|f| !is_drive(&f.name)).unwrap_or(live.len());
+    let mut drives: Vec<db::Folder> = live.drain(..split).chain(added).collect();
+    drives.sort_by_key(|f| f.name.to_uppercase());
+    live.splice(0..0, drives);
+    Ok(())
 }
