@@ -130,7 +130,8 @@ export function WindowTopBar({
                   disabled={!aiStatus.available || !aiEnabled}
                   onClick={() => void updateAiStatus("ai_load_model")}
                 >
-                  Spracovať čakajúce fotografie <small>vyžaduje AI model</small>
+                  Spracovať čakajúce fotografie ({aiStatus.waiting.toLocaleString("sk-SK")}){" "}
+                  <small>vyžaduje AI model</small>
                 </button>
               )}
               <div>
