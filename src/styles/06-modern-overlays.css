@@ -563,6 +563,12 @@ body:has(.compare-overlay) > .tile-context-menu {
   min-width: 0;
   overflow-wrap: anywhere;
 }
+.viewer-canvas.zoomed {
+  cursor: grab;
+}
+.viewer-canvas.zoomed:active {
+  cursor: grabbing;
+}
 .quarantine-days-field {
   display: flex;
   align-items: center;

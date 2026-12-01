@@ -281,11 +281,14 @@ export function ViewerOverlay({
         </div>
         <div
           ref={viewerCanvasRef}
-          className="viewer-canvas"
+          className={"viewer-canvas" + (viewerFit ? "" : " zoomed")}
           onContextMenu={openViewerMenu}
           onPointerDown={(e) => {
-            if (e.button === 0 && !viewerFit && !(e.target as HTMLElement).closest(".viewer-arrow"))
+            if (e.button === 0 && !viewerFit && !(e.target as HTMLElement).closest(".viewer-arrow")) {
+              // Without this the WebView starts a native image drag and the pan stops at once.
+              e.preventDefault();
               e.currentTarget.setPointerCapture(e.pointerId);
+            }
           }}
           onWheel={wheelViewer}
           onPointerMove={(e) => {
@@ -306,6 +309,8 @@ export function ViewerOverlay({
               key={viewerFileKey}
               ref={viewerImageRef}
               className="viewer-image"
+              draggable={false}
+              onDragStart={(event) => event.preventDefault()}
               style={
                 viewerDimensions
                   ? {
