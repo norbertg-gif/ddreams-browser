@@ -9,12 +9,10 @@ let editors: Editor[] = [];
 let suggested = false;
 let initialized: Promise<void> | null = null;
 let pending = Promise.resolve();
-let revision = 0;
 const notify = () => window.dispatchEvent(new Event(EVENT));
 function initialize() {
   if (!initialized)
     initialized = (async () => {
-      const startRevision = revision;
       let disk = await invoke<Editor[]>("get_editors");
       const legacy = readStored<Editor[]>(KEY, []);
       if (!disk.length && Array.isArray(legacy) && legacy.length) {
@@ -30,13 +28,11 @@ function initialize() {
         const detected = await invoke<Editor | null>("detect_photoshop");
         if (detected) {
           disk = [detected];
-          if (revision === startRevision) suggested = true;
+          suggested = true;
         }
       }
-      if (revision === startRevision) {
-        editors = disk;
-        notify();
-      }
+      editors = disk;
+      notify();
     })().catch((error) => {
       initialized = null;
       throw error;
@@ -44,18 +40,15 @@ function initialize() {
   return initialized;
 }
 export function saveEditors(next: Editor[]) {
-  revision++;
-  editors = next;
-  suggested = false;
-  notify();
-  pending = pending
-    .then(async () => {
-      await initialize();
-      await invoke("set_editors", { editors: next });
-    })
-    .catch((error) => {
-      window.alert(`Nastavenia editorov sa nepodarilo uložiť: ${String(error)}`);
-    });
+  const saved = pending.then(async () => {
+    await initialize();
+    await invoke("set_editors", { editors: next });
+    editors = next;
+    suggested = false;
+    notify();
+  });
+  pending = saved.catch(() => {});
+  return saved;
 }
 export async function launchEditor(editor: Editor, assetIds: number[]) {
   await pending;

@@ -81,6 +81,7 @@
   border-radius: 8px;
 }
 .settings-add input,
+.quarantine-settings input,
 .settings-editor .editor-name,
 .file-name-field input,
 .ui-scale-setting select {
@@ -545,3 +546,20 @@ body:has(.compare-overlay) > .tile-context-menu {
   font-size: 11px;
 }
 
+.quarantine-settings input {
+  color-scheme: dark;
+}
+.settings-footer {
+  position: sticky;
+  bottom: 0;
+  margin: 0;
+  padding: 12px 16px;
+  align-items: center;
+  border-top: 1px solid var(--line);
+  background: #14181e;
+}
+.settings-save-status {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

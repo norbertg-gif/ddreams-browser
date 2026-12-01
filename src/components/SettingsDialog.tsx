@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import FileOperationDialog from "./FileOperationDialog";
 import { useFolderRules, type FolderRuleAction } from "../folderRules";
@@ -21,7 +22,7 @@ type Props = {
   aiAvailable: boolean;
   aiStatusText: string;
   aiModelState: string;
-  onToggleAi: () => void;
+  onToggleAi: () => void | Promise<void>;
   uiScale: number;
   onUiScale: (value: number) => void;
   onRemoveSource: (path: string) => void | Promise<void>;
@@ -29,6 +30,36 @@ type Props = {
 
 type MissingSource = import("../bindings/CatalogSourceStatus").CatalogSourceStatus;
 type BackupStatus = import("../bindings/BackupStatus").BackupStatus;
+type Draft = Partial<{
+  incomingFolder: string;
+  quarantine: QuarantineSettings;
+  editors: Editor[];
+  showOtherFiles: boolean;
+  uiScale: number;
+  aiLoadModelAtStart: boolean;
+  aiEnabled: boolean;
+  intervalDays: number;
+}>;
+
+function sameEditors(a: Editor[], b: Editor[]) {
+  return (
+    a.length === b.length &&
+    a.every((editor, index) => {
+      const saved = b[index];
+      return editor.name === saved.name && editor.path === saved.path && editor.multi === saved.multi;
+    })
+  );
+}
+
+function sameQuarantine(a: QuarantineSettings, b: QuarantineSettings) {
+  return (
+    a.folder === b.folder &&
+    a.moveAfterDays === b.moveAfterDays &&
+    a.deleteAfterDays === b.deleteAfterDays &&
+    a.editAfterDays === b.editAfterDays &&
+    a.manageFrom === b.manageFrom
+  );
+}
 
 /** Application settings. Sections grow as features arrive. */
 export default function SettingsDialog({
@@ -55,35 +86,11 @@ export default function SettingsDialog({
   const rules = useFolderRules();
   const [path, setPath] = useState("");
   const [error, setError] = useState("");
+  const [draft, setDraft] = useState<Draft>({});
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [saveError, setSaveError] = useState("");
   const [incomingPicker, setIncomingPicker] = useState(false);
-  const [incomingError, setIncomingError] = useState("");
-  const [incomingBusy, setIncomingBusy] = useState(false);
-  const [quarantine, setQuarantine] = useState(quarantineSettings);
-  useEffect(() => setQuarantine(quarantineSettings), [quarantineSettings]);
-  const saveQuarantine = async () => {
-    if (!quarantine) return;
-    setIncomingError("");
-    setIncomingBusy(true);
-    try {
-      await onQuarantineSettingsChange(quarantine);
-    } catch (error) {
-      setIncomingError(String(error));
-    } finally {
-      setIncomingBusy(false);
-    }
-  };
-  const saveIncoming = async (path: string) => {
-    setIncomingPicker(false);
-    setIncomingError("");
-    setIncomingBusy(true);
-    try {
-      await onIncomingFolderChange(path);
-    } catch (error) {
-      setIncomingError(String(error));
-    } finally {
-      setIncomingBusy(false);
-    }
-  };
   const [backup, setBackup] = useState<BackupStatus | null>(null);
   const [backupBusy, setBackupBusy] = useState(false);
   const [backupDone, setBackupDone] = useState(false);
@@ -92,17 +99,55 @@ export default function SettingsDialog({
   const [showEmptySources, setShowEmptySources] = useState(false);
   const [sourcesLoading, setSourcesLoading] = useState(false);
   const box = useRef<HTMLDivElement>(null);
-  const editors = useEditors();
+  const quarantineForm = useRef<HTMLFormElement>(null);
+  const backupOperation = useRef(Promise.resolve());
+  const toggleAi = useRef(onToggleAi);
+  const savedEditors = useEditors();
   const [editorError, setEditorError] = useState("");
   const [picking, setPicking] = useState(false);
+  const [savingDetectedEditor, setSavingDetectedEditor] = useState(false);
+  const editorControlsDisabled = saving || picking || savingDetectedEditor;
+  const editors = draft.editors ?? savedEditors;
+  const currentEditors = useRef(editors);
+  useLayoutEffect(() => {
+    toggleAi.current = onToggleAi;
+    currentEditors.current = editors;
+  }, [onToggleAi, editors]);
+  const incoming = draft.incomingFolder ?? incomingFolder;
+  const quarantine = draft.quarantine ?? quarantineSettings;
+  const intervalDays = draft.intervalDays ?? backup?.intervalDays;
+  const otherFiles = draft.showOtherFiles ?? showOtherFiles;
+  const scale = draft.uiScale ?? uiScale;
+  const loadModelAtStart = draft.aiLoadModelAtStart ?? aiLoadModelAtStart;
+  const enableAi = draft.aiEnabled ?? aiEnabled;
+
+  const incomingChanged = incoming !== incomingFolder;
+  const quarantineChanged = !!(quarantine && quarantineSettings && !sameQuarantine(quarantine, quarantineSettings));
+  const editorsChanged = !sameEditors(editors, savedEditors);
+  const intervalChanged = intervalDays !== backup?.intervalDays;
+  const dirty =
+    incomingChanged ||
+    quarantineChanged ||
+    editorsChanged ||
+    intervalChanged ||
+    otherFiles !== showOtherFiles ||
+    scale !== uiScale ||
+    loadModelAtStart !== aiLoadModelAtStart ||
+    enableAi !== aiEnabled;
+
+  const editDraft = (patch: Draft) => {
+    setDraft((current) => ({ ...current, ...patch }));
+    setSaved(false);
+  };
+  const setQuarantine = (quarantine: QuarantineSettings) => editDraft({ quarantine });
   const setEditor = (index: number, patch: Partial<Editor>) =>
-    saveEditors(editors.map((e, i) => (i === index ? { ...e, ...patch } : e)));
+    editDraft({ editors: editors.map((e, i) => (i === index ? { ...e, ...patch } : e)) });
   const moveEditor = (index: number, to: number) => {
     if (to < 0 || to >= editors.length) return;
     const next = [...editors];
     const [item] = next.splice(index, 1);
     next.splice(to, 0, item);
-    saveEditors(next);
+    editDraft({ editors: next });
   };
   const addEditor = async () => {
     setEditorError("");
@@ -110,18 +155,38 @@ export default function SettingsDialog({
     try {
       const path = await invoke<string | null>("pick_editor_program");
       if (!path) return;
-      if (editors.some((e) => e.path.toLowerCase() === path.toLowerCase())) {
+      const current = currentEditors.current;
+      if (current.some((e) => e.path.toLowerCase() === path.toLowerCase())) {
         setEditorError("Tento program už v zozname je.");
         return;
       }
       const name = (path.split(/[\\/]/).pop() ?? path).replace(/\.exe$/i, "");
-      saveEditors([...editors, { name, path, multi: true }]);
+      editDraft({ editors: [...current, { name, path, multi: true }] });
     } catch (e) {
       setEditorError(String(e));
     } finally {
       setPicking(false);
     }
   };
+  const saveDetectedEditor = async () => {
+    setSavingDetectedEditor(true);
+    try {
+      await saveEditors(editors);
+      setDraft((current) => ({ ...current, editors: undefined }));
+    } catch (error) {
+      window.alert(`Nastavenia editorov sa nepodarilo uložiť: ${String(error)}`);
+    } finally {
+      setSavingDetectedEditor(false);
+    }
+  };
+  const close = useCallback(() => {
+    if (!saving && (!dirty || window.confirm("Máš neuložené zmeny. Zavrieť bez uloženia?"))) onClose();
+  }, [saving, dirty, onClose]);
+  useEffect(() => {
+    if (!saved) return;
+    const timer = window.setTimeout(() => setSaved(false), 1500);
+    return () => window.clearTimeout(timer);
+  }, [saved]);
   useEffect(() => {
     const reloadSources = () => {
       setSourcesLoading(true);
@@ -138,29 +203,45 @@ export default function SettingsDialog({
       if (e.key === "Escape") {
         e.stopPropagation();
         if (incomingPicker) setIncomingPicker(false);
-        else onClose();
+        else close();
       }
     };
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
-  }, [onClose, incomingPicker]);
+  }, [close, incomingPicker]);
   useEffect(() => {
+    let active = true;
     void invoke<BackupStatus>("get_backup_status")
-      .then(setBackup)
-      .catch((e) => setBackupError(String(e)));
+      .then((status) => {
+        if (active) setBackup((current) => current ?? status);
+      })
+      .catch((e) => {
+        if (active) setBackupError(String(e));
+      });
     setSourcesLoading(true);
     void invoke<MissingSource[]>("get_catalog_missing_sources")
       .then(setMissingSources)
       .catch(() => setMissingSources([]))
       .finally(() => setSourcesLoading(false));
+    return () => {
+      active = false;
+    };
   }, []);
+  const queueBackupOperation = (run: () => Promise<void>) => {
+    // Both backup commands update the same backup state file.
+    const operation = backupOperation.current.then(run);
+    backupOperation.current = operation.catch(() => {});
+    return operation;
+  };
   const backupNow = async () => {
     setBackupBusy(true);
     setBackupDone(false);
     setBackupError("");
     try {
-      await invoke<string>("backup_catalog_now");
-      setBackup(await invoke<BackupStatus>("get_backup_status"));
+      await queueBackupOperation(async () => {
+        await invoke<string>("backup_catalog_now");
+        setBackup(await invoke<BackupStatus>("get_backup_status"));
+      });
       setBackupDone(true);
       window.setTimeout(() => setBackupDone(false), 1800);
     } catch (e) {
@@ -169,13 +250,66 @@ export default function SettingsDialog({
       setBackupBusy(false);
     }
   };
-  const changeInterval = async (days: number) => {
-    setBackupError("");
+  const save = async () => {
+    if (!dirty || saving || picking || savingDetectedEditor) return;
+    if (quarantineForm.current && !quarantineForm.current.checkValidity()) {
+      setSaveError("Skontroluj počet dní a dátum v nastaveniach karantény.");
+      return;
+    }
+    if (readOnly && (incomingChanged || quarantineChanged)) {
+      setSaveError("Katalóg je iba na čítanie.");
+      return;
+    }
+    setSaveError("");
+    setSaved(false);
+    setSaving(true);
+    const remaining = { ...draft };
     try {
-      await invoke("set_backup_interval_days", { days });
-      setBackup(await invoke<BackupStatus>("get_backup_status"));
-    } catch (e) {
-      setBackupError(String(e));
+      if (incomingChanged) {
+        await onIncomingFolderChange(incoming);
+        delete remaining.incomingFolder;
+      }
+      if (quarantineChanged && quarantine) {
+        await onQuarantineSettingsChange(quarantine);
+        delete remaining.quarantine;
+      }
+      if (editorsChanged) {
+        await saveEditors(editors);
+        delete remaining.editors;
+      }
+      if (otherFiles !== showOtherFiles) {
+        onShowOtherFiles(otherFiles);
+        delete remaining.showOtherFiles;
+      }
+      if (scale !== uiScale) {
+        onUiScale(scale);
+        delete remaining.uiScale;
+      }
+      if (loadModelAtStart !== aiLoadModelAtStart) {
+        // The AI toggle reads this preference from the latest parent render.
+        if (enableAi && !aiEnabled) flushSync(() => onAiLoadModelAtStart(loadModelAtStart));
+        else onAiLoadModelAtStart(loadModelAtStart);
+        delete remaining.aiLoadModelAtStart;
+      }
+      if (enableAi !== aiEnabled) {
+        await toggleAi.current();
+        delete remaining.aiEnabled;
+      }
+      if (intervalChanged && intervalDays !== undefined) {
+        await queueBackupOperation(async () => {
+          await invoke("set_backup_interval_days", { days: intervalDays });
+          setBackup((current) => current && { ...current, intervalDays });
+          delete remaining.intervalDays;
+          setBackup(await invoke<BackupStatus>("get_backup_status"));
+        });
+      }
+      setDraft({});
+      setSaved(true);
+    } catch (error) {
+      setDraft(remaining);
+      setSaveError(String(error));
+    } finally {
+      setSaving(false);
     }
   };
   const add = async (mode: "include" | "exclude") => {
@@ -195,13 +329,13 @@ export default function SettingsDialog({
       <div
         className="modal-backdrop"
         onPointerDown={(e) => {
-          if (!box.current?.contains(e.target as Node)) onClose();
+          if (!box.current?.contains(e.target as Node)) close();
         }}
       >
         <div className="settings-dialog" ref={box} role="dialog" aria-label="Nastavenia">
           <div className="settings-head">
             <b>Nastavenia</b>
-            <button onClick={onClose} title="Zavrieť (Esc)">
+            <button disabled={saving} onClick={close} title="Zavrieť (Esc)">
               ✕
             </button>
           </div>
@@ -258,8 +392,9 @@ export default function SettingsDialog({
               <label>
                 Pripomínať zálohu:{" "}
                 <select
-                  value={backup?.intervalDays ?? 30}
-                  onChange={(e) => void changeInterval(Number(e.target.value))}
+                  disabled={saving || !backup}
+                  value={intervalDays ?? 30}
+                  onChange={(e) => editDraft({ intervalDays: Number(e.target.value) })}
                 >
                   <option value={30}>každý mesiac</option>
                   <option value={14}>každé 2 týždne</option>
@@ -338,12 +473,17 @@ export default function SettingsDialog({
           <section className="settings-section">
             <h3>Zobrazenie</h3>
             <label className="settings-check">
-              <input type="checkbox" checked={showOtherFiles} onChange={(e) => onShowOtherFiles(e.target.checked)} />{" "}
+              <input
+                type="checkbox"
+                disabled={saving}
+                checked={otherFiles}
+                onChange={(e) => editDraft({ showOtherFiles: e.target.checked })}
+              />{" "}
               Zobrazovať aj iné súbory než fotky a videá
             </label>
             <label className="settings-check ui-scale-setting">
               Veľkosť písma rozhrania:{" "}
-              <select value={uiScale} onChange={(e) => onUiScale(Number(e.target.value))}>
+              <select disabled={saving} value={scale} onChange={(e) => editDraft({ uiScale: Number(e.target.value) })}>
                 <option value={1}>Malé (predvolené)</option>
                 <option value={1.1}>Stredné</option>
                 <option value={1.2}>Veľké</option>
@@ -366,6 +506,7 @@ export default function SettingsDialog({
                   <div key={editor.path} className="settings-editor">
                     <input
                       className="editor-name"
+                      disabled={editorControlsDisabled}
                       value={editor.name}
                       onChange={(e) => setEditor(index, { name: e.target.value })}
                       title="Názov v menu"
@@ -376,26 +517,36 @@ export default function SettingsDialog({
                     <label title="Program otvorí všetky vybrané súbory naraz">
                       <input
                         type="checkbox"
+                        disabled={editorControlsDisabled}
                         checked={editor.multi}
                         onChange={(e) => setEditor(index, { multi: e.target.checked })}
                       />{" "}
                       viac súborov
                     </label>
-                    <button disabled={index === 0} onClick={() => moveEditor(index, index - 1)} title="Vyššie">
+                    <button
+                      disabled={editorControlsDisabled || index === 0}
+                      onClick={() => moveEditor(index, index - 1)}
+                      title="Vyššie"
+                    >
                       ↑
                     </button>
                     <button
-                      disabled={index === editors.length - 1}
+                      disabled={editorControlsDisabled || index === editors.length - 1}
                       onClick={() => moveEditor(index, index + 1)}
                       title="Nižšie"
                     >
                       ↓
                     </button>
-                    <button disabled={index === 0} onClick={() => moveEditor(index, 0)} title="Nastaviť ako predvolený">
+                    <button
+                      disabled={editorControlsDisabled || index === 0}
+                      onClick={() => moveEditor(index, 0)}
+                      title="Nastaviť ako predvolený"
+                    >
                       Predvolený
                     </button>
                     <button
-                      onClick={() => saveEditors(editors.filter((_, i) => i !== index))}
+                      disabled={editorControlsDisabled}
+                      onClick={() => editDraft({ editors: editors.filter((_, i) => i !== index) })}
                       title="Odstrániť zo zoznamu"
                     >
                       Odstrániť
@@ -405,8 +556,12 @@ export default function SettingsDialog({
               </div>
             )}
             <div className="settings-add">
-              {editorsSuggested() && <button onClick={() => saveEditors(editors)}>Uložiť zistený editor</button>}
-              <button disabled={picking} onClick={() => void addEditor()}>
+              {editorsSuggested() && (
+                <button disabled={editorControlsDisabled} onClick={() => void saveDetectedEditor()}>
+                  Uložiť zistený editor
+                </button>
+              )}
+              <button disabled={editorControlsDisabled} onClick={() => void addEditor()}>
                 {picking ? "Vyberáš program…" : "Pridať program…"}
               </button>
             </div>
@@ -415,28 +570,22 @@ export default function SettingsDialog({
           <section className="settings-section">
             <h3>Import a karanténa</h3>
             <strong>Importovací (zdrojový) priečinok</strong>
-            <p className="settings-help" title={incomingFolder}>
-              {incomingFolder || "Priečinok zatiaľ nie je vybraný."}
+            <p className="settings-help" title={incoming}>
+              {incoming || "Priečinok zatiaľ nie je vybraný."}
             </p>
             <div className="settings-add">
-              <button disabled={readOnly || incomingBusy} onClick={() => setIncomingPicker(true)}>
+              <button disabled={readOnly || saving} onClick={() => setIncomingPicker(true)}>
                 Vybrať priečinok…
               </button>
-              {incomingFolder && (
-                <button disabled={readOnly || incomingBusy} onClick={() => void saveIncoming("")}>
+              {incoming && (
+                <button disabled={readOnly || saving} onClick={() => editDraft({ incomingFolder: "" })}>
                   Zrušiť výber
                 </button>
               )}
             </div>
             {quarantine && (
-              <form
-                className="quarantine-settings"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  void saveQuarantine();
-                }}
-              >
-                <fieldset disabled={readOnly || incomingBusy}>
+              <form ref={quarantineForm} className="quarantine-settings" onSubmit={(event) => event.preventDefault()}>
+                <fieldset disabled={readOnly || saving}>
                   <label>
                     Priečinok karantény
                     <input
@@ -493,27 +642,29 @@ export default function SettingsDialog({
                     Prázdna cesta použije priečinok _Karanténa vedľa importu. Hodnota 0 vypne príslušnú kontrolu pri
                     štarte.
                   </small>
-                  <div>
-                    <button type="submit">Uložiť nastavenia karantény</button>
-                  </div>
                 </fieldset>
               </form>
             )}
-            {incomingError && <small className="settings-error">{incomingError}</small>}
           </section>
           <section className="settings-section">
             <h3>AI</h3>
             {aiAvailable ? (
               <>
                 <label className="settings-check">
-                  <input type="checkbox" checked={aiEnabled} onChange={onToggleAi} /> Zapnúť AI (hľadanie obsahom,
-                  návrhy, farby, duplicity)
+                  <input
+                    type="checkbox"
+                    disabled={saving}
+                    checked={enableAi}
+                    onChange={(event) => editDraft({ aiEnabled: event.target.checked })}
+                  />{" "}
+                  Zapnúť AI (hľadanie obsahom, návrhy, farby, duplicity)
                 </label>
                 <label className="settings-check">
                   <input
                     type="checkbox"
-                    checked={aiLoadModelAtStart}
-                    onChange={(event) => onAiLoadModelAtStart(event.target.checked)}
+                    disabled={saving}
+                    checked={loadModelAtStart}
+                    onChange={(event) => editDraft({ aiLoadModelAtStart: event.target.checked })}
                   />{" "}
                   Načítať AI model pri štarte
                 </label>
@@ -531,13 +682,28 @@ export default function SettingsDialog({
               <p className="settings-help">AI modul nie je nainštalovaný.</p>
             )}
           </section>
+          <footer className="settings-footer confirm-actions">
+            <div className="settings-save-status" role="status">
+              {saveError && <small className="settings-error">{saveError}</small>}
+              {saved && <small>Uložené</small>}
+            </div>
+            <button disabled={!dirty || editorControlsDisabled} onClick={() => void save()}>
+              {saving ? "Ukladám…" : "Uložiť"}
+            </button>
+            <button disabled={saving} onClick={close}>
+              Zavrieť
+            </button>
+          </footer>
         </div>
       </div>
       {incomingPicker && (
         <FileOperationDialog
           mode="select"
-          initialPath={incomingFolder}
-          onChoose={(path) => void saveIncoming(path)}
+          initialPath={incoming}
+          onChoose={(path) => {
+            editDraft({ incomingFolder: path });
+            setIncomingPicker(false);
+          }}
           onClose={() => setIncomingPicker(false)}
         />
       )}

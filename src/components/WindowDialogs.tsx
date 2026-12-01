@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { formatBytes } from "./AssetGrid";
 import ThumbnailInfoDialog from "./ThumbnailInfoDialog";
 import SettingsDialog from "./SettingsDialog";
@@ -81,14 +82,14 @@ type WindowDialogsProps = {
   >;
   aiSettings: Pick<
     ReturnType<typeof useAiSettings>,
-    "aiStatus" | "aiEnabled" | "aiLoadModelAtStart" | "setAiLoadModelAtStart"
+    "aiStatus" | "setAiStatus" | "aiEnabled" | "setAiEnabled" | "aiLoadModelAtStart" | "setAiLoadModelAtStart"
   >;
   iptc: Pick<
     ReturnType<typeof useIptc>,
     "iptcIds" | "setIptcIds" | "iptcEditIssues" | "setIptcEditIssues" | "finishIptcWrite"
   >;
   quarantine: Pick<ReturnType<typeof useQuarantine>, "runQuarantine" | "inspectQuarantineReview">;
-  ai: Pick<ReturnType<typeof useAi>, "aiChipText" | "toggleAi">;
+  ai: Pick<ReturnType<typeof useAi>, "aiChipText">;
 };
 
 export function WindowDialogs({
@@ -163,10 +164,18 @@ export function WindowDialogs({
     quarantineFailures,
     setQuarantineFailures,
   } = review;
-  const { aiStatus, aiEnabled, aiLoadModelAtStart, setAiLoadModelAtStart } = aiSettings;
+  const { aiStatus, setAiStatus, aiEnabled, setAiEnabled, aiLoadModelAtStart, setAiLoadModelAtStart } = aiSettings;
   const { iptcIds, setIptcIds, iptcEditIssues, setIptcEditIssues, finishIptcWrite } = iptc;
   const { runQuarantine, inspectQuarantineReview } = quarantine;
-  const { aiChipText, toggleAi } = ai;
+  const { aiChipText } = ai;
+  const toggleAi = async () => {
+    const enabled = !aiEnabled;
+    const status = enabled
+      ? await invoke<typeof aiStatus>("ai_start", { lazyModel: !aiLoadModelAtStart })
+      : await invoke<typeof aiStatus>("ai_stop");
+    setAiStatus(status);
+    setAiEnabled(enabled);
+  };
   return (
     <>
       {iptcIds && (
@@ -421,7 +430,7 @@ export function WindowDialogs({
           aiAvailable={aiStatus.available}
           aiStatusText={aiChipText}
           aiModelState={aiStatus.modelState}
-          onToggleAi={() => void toggleAi()}
+          onToggleAi={toggleAi}
           uiScale={uiScale}
           onUiScale={setUiScale}
           onRemoveSource={(path) => void requestRemoveCatalog(path)}
