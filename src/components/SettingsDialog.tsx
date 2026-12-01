@@ -20,6 +20,7 @@ type Props = {
   onAiLoadModelAtStart: (value: boolean) => void;
   aiAvailable: boolean;
   aiStatusText: string;
+  aiModelState: string;
   onToggleAi: () => void;
   uiScale: number;
   onUiScale: (value: number) => void;
@@ -45,6 +46,7 @@ export default function SettingsDialog({
   onAiLoadModelAtStart,
   aiAvailable,
   aiStatusText,
+  aiModelState,
   onToggleAi,
   uiScale,
   onUiScale,
@@ -516,7 +518,14 @@ export default function SettingsDialog({
                   Načítať AI model pri štarte
                 </label>
                 <p className="settings-help">Zmena sa prejaví pri ďalšom zapnutí AI.</p>
-                <p className="settings-help">{aiStatusText}. Vypnutím sa uvoľní pamäť grafickej karty.</p>
+                <p className="settings-help">
+                  {aiStatusText.replace(/…$/, "")}.{" "}
+                  {!aiEnabled
+                    ? ""
+                    : aiModelState === "ready" || aiModelState === "loading"
+                      ? "Model je v pamäti grafickej karty; vypnutím AI sa uvoľní."
+                      : "Model nie je načítaný a grafickú kartu nezaťažuje. Načíta sa až pri hľadaní obsahom alebo po Spracovať čakajúce fotografie."}
+                </p>
               </>
             ) : (
               <p className="settings-help">AI modul nie je nainštalovaný.</p>

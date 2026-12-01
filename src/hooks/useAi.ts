@@ -241,7 +241,11 @@ export function useAi({ setToast, assetFilter, navigation, series, aiSettings }:
         : aiStatus.state === "indexing"
           ? `AI indexuje ${aiStatus.indexed.toLocaleString("sk-SK")} / ${aiStatus.total.toLocaleString("sk-SK")}${aiStatus.etaS != null ? ` · ~${Math.max(1, Math.round(aiStatus.etaS / 3600))} h` : ""}`
           : aiStatus.state === "ready"
-            ? "AI pripravené"
+            ? aiStatus.modelState === "loading"
+              ? "AI model sa načítava…"
+              : aiStatus.modelState === "unloaded"
+                ? "AI pripravené (bez modelu)"
+                : "AI pripravené"
             : aiStatus.state === "paused"
               ? "AI pozastavené"
               : aiStatus.state === "error"

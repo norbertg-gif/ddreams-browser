@@ -420,6 +420,7 @@ export function WindowDialogs({
           onAiLoadModelAtStart={setAiLoadModelAtStart}
           aiAvailable={aiStatus.available}
           aiStatusText={aiChipText}
+          aiModelState={aiStatus.modelState}
           onToggleAi={() => void toggleAi()}
           uiScale={uiScale}
           onUiScale={setUiScale}
