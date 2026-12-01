@@ -347,7 +347,7 @@ export function WindowToolbar({
               }}
               placeholder="Hľadať obsahom (AI)…"
             />
-            {aiSearchBusy && <i className="ai-search-spinner" aria-label="Vyh?ad?vam" />}
+            {aiSearchBusy && <i className="ai-search-spinner" aria-label="Vyhľadávam" />}
           </label>,
           aiSearchTarget,
         )}

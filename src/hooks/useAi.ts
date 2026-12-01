@@ -254,6 +254,15 @@ export function useAi({ setToast, assetFilter, navigation, series, aiSettings }:
   const aiSearch = async () => {
     const text = aiQuery.trim();
     if (!text || !aiReady || aiSearchBusy) return;
+    if (
+      aiStatus.modelState === "unloaded" &&
+      !window.confirm(
+        "Hľadanie obsahom potrebuje AI model, ktorý teraz nie je načítaný.\n\n" +
+          "Model zaberie asi 1,9 GB v pamäti grafickej karty a načítanie trvá zhruba 15–60 s. " +
+          "V pamäti ostane, kým AI nevypneš.\n\nNačítať model a hľadať?",
+      )
+    )
+      return;
     setAiSearchBusy(true);
     try {
       const result = await invoke<AiSearchPage>("ai_search_text", { query: text, limit: 300 });
