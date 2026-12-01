@@ -563,3 +563,37 @@ body:has(.compare-overlay) > .tile-context-menu {
   min-width: 0;
   overflow-wrap: anywhere;
 }
+.quarantine-days-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.quarantine-days-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 50%;
+}
+.quarantine-days-control input[type="number"] {
+  flex: 1;
+  min-width: 0;
+  max-width: none;
+}
+.quarantine-days-control input[type="number"]:disabled {
+  opacity: 0.55;
+}
+.quarantine-settings .quarantine-days-off {
+  display: inline-flex;
+  justify-content: flex-start;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  color: var(--muted);
+}
+.quarantine-settings .quarantine-days-off input[type="checkbox"] {
+  width: auto;
+  max-width: none;
+  background: none;
+  border: 0;
+}

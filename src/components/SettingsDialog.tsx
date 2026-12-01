@@ -100,6 +100,8 @@ export default function SettingsDialog({
   const [sourcesLoading, setSourcesLoading] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   const quarantineForm = useRef<HTMLFormElement>(null);
+  // Last non-zero day counts, restored when a check is switched back on.
+  const lastDays = useRef<Partial<Record<"moveAfterDays" | "deleteAfterDays" | "editAfterDays", number>>>({});
   const backupOperation = useRef(Promise.resolve());
   const toggleAi = useRef(onToggleAi);
   const savedEditors = useEditors();
@@ -594,41 +596,52 @@ export default function SettingsDialog({
                       onChange={(event) => setQuarantine({ ...quarantine, folder: event.target.value })}
                     />
                   </label>
-                  <label>
-                    Presunúť do karantény po (dňoch)
-                    <input
-                      type="number"
-                      min="0"
-                      max="4294967295"
-                      required
-                      value={Number.isNaN(quarantine.moveAfterDays) ? "" : quarantine.moveAfterDays}
-                      onChange={(event) => setQuarantine({ ...quarantine, moveAfterDays: event.target.valueAsNumber })}
-                    />
-                  </label>
-                  <label>
-                    Zmazať z karantény po (dňoch)
-                    <input
-                      type="number"
-                      min="0"
-                      max="4294967295"
-                      required
-                      value={Number.isNaN(quarantine.deleteAfterDays) ? "" : quarantine.deleteAfterDays}
-                      onChange={(event) =>
-                        setQuarantine({ ...quarantine, deleteAfterDays: event.target.valueAsNumber })
-                      }
-                    />
-                  </label>
-                  <label>
-                    Na úpravu: po koľkých dňoch ponúknuť do karantény
-                    <input
-                      type="number"
-                      min="0"
-                      max="4294967295"
-                      required
-                      value={Number.isNaN(quarantine.editAfterDays) ? "" : quarantine.editAfterDays}
-                      onChange={(event) => setQuarantine({ ...quarantine, editAfterDays: event.target.valueAsNumber })}
-                    />
-                  </label>
+                  {(
+                    [
+                      ["moveAfterDays", "Presunúť do karantény po (dňoch)", "nepresúva sa", 60],
+                      ["deleteAfterDays", "Zmazať z karantény po (dňoch)", "nemaže sa", 30],
+                      ["editAfterDays", "Na úpravu: po koľkých dňoch ponúknuť do karantény", "neponúka sa", 90],
+                    ] as const
+                  ).map(([key, title, offText, fallback]) => {
+                    const value = quarantine[key];
+                    const off = value === 0;
+                    return (
+                      <div className="quarantine-days-field" key={key}>
+                        <label htmlFor={`quarantine-${key}`}>{title}</label>
+                        <span className="quarantine-days-control">
+                          <input
+                            id={`quarantine-${key}`}
+                            type="number"
+                            min={off ? 0 : 1}
+                            max="4294967295"
+                            required
+                            disabled={off}
+                            placeholder={offText}
+                            value={off || Number.isNaN(value) ? "" : value}
+                            onChange={(event) => {
+                              const next = event.target.valueAsNumber;
+                              if (next > 0) lastDays.current[key] = next;
+                              setQuarantine({ ...quarantine, [key]: next });
+                            }}
+                          />
+                          <label className="quarantine-days-off" title="Vypnúť túto kontrolu pri štarte">
+                            <input
+                              type="checkbox"
+                              checked={off}
+                              onChange={(event) => {
+                                if (event.target.checked && value > 0) lastDays.current[key] = value;
+                                setQuarantine({
+                                  ...quarantine,
+                                  [key]: event.target.checked ? 0 : (lastDays.current[key] ?? fallback),
+                                });
+                              }}
+                            />{" "}
+                            vypnuté
+                          </label>
+                        </span>
+                      </div>
+                    );
+                  })}
                   <label>
                     Spravovať len fotky nasnímané od (dátum)
                     <input
@@ -639,7 +652,7 @@ export default function SettingsDialog({
                     />
                   </label>
                   <small>
-                    Prázdna cesta použije priečinok _Karanténa vedľa importu. Hodnota 0 vypne príslušnú kontrolu pri
+                    Prázdna cesta použije priečinok _Karanténa vedľa importu. Voľba vypnuté vypne príslušnú kontrolu pri
                     štarte.
                   </small>
                 </fieldset>
