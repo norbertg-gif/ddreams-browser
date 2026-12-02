@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { launchEditor, useEditors, type Editor } from "./editors";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import AssetGrid, { formatBytes, type AssetGridHandle } from "./components/AssetGrid";
+import AssetGrid, { formatBytes, type AssetGridHandle, type GridAsset } from "./components/AssetGrid";
+import AbSelectView from "./components/AbSelectView";
 import CompareView from "./components/CompareView";
+import { MAX_AB_PHOTOS, type AbChoice } from "./abSelect";
 import MapView from "./components/MapView";
 import LeftPanel from "./components/LeftPanel";
 import RightPanel from "./components/RightPanel";
@@ -153,6 +155,9 @@ export default function App() {
     viewer,
     setViewer,
     comparison,
+    abSelection,
+    setAbSelection,
+    closeAbSelection,
     setComparison,
     closeComparison,
     restoreGridFocus,
@@ -334,6 +339,39 @@ export default function App() {
     viewerAssets,
   });
   const { requestQuarantineMove, requestQuarantineDelete } = quarantine;
+  const openingAb = useRef(false);
+  const openAbSelection = async (count: number, loadPhotos: () => Promise<GridAsset[] | null>) => {
+    if (openingAb.current || abSelection || comparison) return;
+    openingAb.current = true;
+    try {
+      if (!appInfo || appInfo.readonly) throw new Error("A/B výber vyžaduje katalóg otvorený na zápis.");
+      if (!quarantineSettings?.quarantineFolder?.trim())
+        throw new Error("Najprv nastav priečinok karantény v Nastaveniach");
+      if (count > MAX_AB_PHOTOS) throw new Error(`A/B výber podporuje najviac ${MAX_AB_PHOTOS} vybraných položiek.`);
+      if (count < 2) throw new Error("Vyber aspoň dve použiteľné fotky.");
+      const photos = await loadPhotos();
+      if (!photos || viewerState.currentViewer.current) return;
+      const skipped = count - photos.length;
+      if (photos.length < 2) throw new Error(`Na A/B výber treba aspoň dve použiteľné fotky. Preskočené položky: ${skipped}.`);
+      setAbSelection({ photos, skipped });
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : String(error));
+      window.setTimeout(() => setToast(""), 6000);
+    } finally {
+      openingAb.current = false;
+    }
+  };
+  const confirmAbSelection = async (session: string, pairs: AbChoice[], assetIds: number[], onRecorded: () => void) => {
+    const record = async () => {
+      // Uncatalogued photos only have temporary negative ids, useless for later learning.
+      const catalogued = pairs.filter((pair) => pair.winner > 0 && pair.loser > 0);
+      if (catalogued.length) await invoke("record_ab_choices", { session, pairs: catalogued });
+      onRecorded();
+    };
+    if (assetIds.length) {
+      await quarantine.runQuarantine("move_to_quarantine", { assetIds, conflict: "skip", suggestionsOnly: false }, record);
+    } else await record();
+  };
   const iptc = useIptc({ appInfo, setToast, files, assetValueState, listing, assetValues });
   const { iptcToken, editIptc, openIptcWrite } = iptc;
   useEffect(() => {
@@ -404,7 +442,7 @@ export default function App() {
         navigation={navigation}
         ai={ai}
       />
-      <div className="workspace" inert={!!comparison}>
+      <div className="workspace" inert={!!comparison || !!abSelection}>
         <LeftPanel
           hosts={dockHosts}
           onNavigate={navigate}
@@ -715,9 +753,10 @@ export default function App() {
                 onSelect={select}
                 onSelectRange={selectRange}
                 onSelectAll={(ids) => void selectAll(ids)}
-                onCompare={openComparison}
+                onCompare={(photos) => { if (!openingAb.current) openComparison(photos); }}
+                onAbSelect={(count, loadPhotos) => void openAbSelection(count, loadPhotos)}
                 onWriteIptc={(ids) => void openIptcWrite(ids)}
-                comparisonOpen={!!comparison}
+                comparisonOpen={!!comparison || !!abSelection}
                 onOpen={(asset, index) => {
                   if (asset.isDirectory) {
                     const id = asset.folderId ?? asset.id;
@@ -832,6 +871,19 @@ export default function App() {
             closeComparison();
             void findSimilar(asset);
           }}
+        />
+      )}
+      {abSelection && (
+        <AbSelectView
+          {...abSelection}
+          epoch={epoch}
+          qualityToken={aiTick}
+          uiScale={uiScale}
+          formats={formats}
+          initialRawDecode={rawDecode}
+          onClose={closeAbSelection}
+          onRestoreFocus={restoreGridFocus}
+          onConfirm={confirmAbSelection}
         />
       )}
       <WindowDialogs

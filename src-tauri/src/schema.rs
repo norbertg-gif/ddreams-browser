@@ -31,6 +31,17 @@ pub fn migrate_catalog(connection: &mut Connection) -> Result<(), String> {
         set_meta_if_absent(&transaction, "import_date", &iso_now())?;
         set_meta_if_absent(&transaction, "schema_version", "1")?;
     }
+    // Additive table without a schema bump, so an older build can still open the catalog.
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ab_choices(
+            id INTEGER PRIMARY KEY,
+            session TEXT NOT NULL,
+            winner_asset_id INTEGER NOT NULL,
+            loser_asset_id INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_ab_choices_session ON ab_choices(session);",
+    ).map_err(|e| e.to_string())?;
     seed_legacy_id_limits(&transaction)?;
     transaction.execute_batch("CREATE INDEX IF NOT EXISTS folders_norm_path ON folders(lower(rtrim(replace(path,'/','\\'),'\\'))); CREATE INDEX IF NOT EXISTS idx_assets_folder_listed ON assets(folder_id,is_listed); CREATE TABLE IF NOT EXISTS asset_color_overrides(asset_id INTEGER NOT NULL,color TEXT NOT NULL,state INTEGER NOT NULL CHECK(state IN (0,1)),PRIMARY KEY(asset_id,color)); CREATE TABLE IF NOT EXISTS ai_suggestion_rejections(asset_id INTEGER NOT NULL,kind TEXT NOT NULL,label_id INTEGER NOT NULL,PRIMARY KEY(asset_id,kind,label_id)); CREATE TABLE IF NOT EXISTS ddreams_folder_rules(path TEXT PRIMARY KEY COLLATE NOCASE,mode TEXT NOT NULL CHECK(mode IN ('include','exclude')),created TEXT NOT NULL);").map_err(|e|e.to_string())?;
     if !crate::incoming::has_deletion_column(&transaction).map_err(|e| e.to_string())? {
@@ -112,6 +123,30 @@ mod tests {
         let connection=Connection::open_in_memory().unwrap();
         connection.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);CREATE TABLE folders(id INTEGER PRIMARY KEY,path TEXT);CREATE TABLE assets(id INTEGER PRIMARY KEY,folder_id INTEGER,is_listed INTEGER,ext_lower TEXT,exif_date TEXT,acdsee_date TEXT,file_modified TEXT);").unwrap();
         connection
+    }
+
+    #[test]
+    fn migration_adds_ab_choices_to_version_one_catalog() {
+        use crate::ab_select::{insert_choices, Choice};
+
+        let mut connection = fixture();
+        connection.execute_batch(
+            "CREATE TABLE ddreams_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+             INSERT INTO ddreams_meta VALUES('schema_version','1');",
+        ).unwrap();
+        migrate_catalog(&mut connection).unwrap();
+        let choices = [Choice { winner: 31, loser: 12 }, Choice { winner: 42, loser: 31 }];
+        insert_choices(&mut connection, "session", &choices, 100).unwrap();
+        insert_choices(&mut connection, "session", &choices, 101).unwrap();
+        let mut stmt = connection
+            .prepare("SELECT session,winner_asset_id,loser_asset_id,created_at FROM ab_choices ORDER BY id")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![("session".into(), 31, 12, 101), ("session".into(), 42, 31, 101)]);
     }
 
     #[test]

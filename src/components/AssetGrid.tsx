@@ -77,6 +77,7 @@ type Props = {
   onSelectRange: (ids: number[], asset: Asset, index: number, add: boolean) => void;
   onSelectAll: (ids: number[]) => void;
   onCompare: (photos: GridAsset[]) => void;
+  onAbSelect: (count: number, loadPhotos: () => Promise<GridAsset[] | null>) => void;
   onWriteIptc: (ids: number[]) => void;
   comparisonOpen: boolean;
   onOpen: (asset: Asset, index: number) => void;
@@ -123,6 +124,7 @@ export default function AssetGrid({
   onSelectRange,
   onSelectAll,
   onCompare,
+  onAbSelect,
   comparisonOpen,
   onWriteIptc,
   onOpen,
@@ -544,8 +546,8 @@ export default function AssetGrid({
   const currentSelection = useRef(selectedIds);
   currentSelection.current = selectedIds;
   const [comparisonSelection, setComparisonSelection] = useState<Set<number> | null>(null);
-  const resolveComparison = useCallback(async (): Promise<GridAsset[]> => {
-    if (selectedIds.size < 2 || selectedIds.size > 4) return [];
+  const resolveComparison = useCallback(async (forAb = false): Promise<GridAsset[]> => {
+    if (!forAb && (selectedIds.size < 2 || selectedIds.size > 4)) return [];
     const wanted = new Set(selectedIds);
     const entries: GridAsset[] = [];
     const add = (asset: Asset, index: number) => {
@@ -555,25 +557,28 @@ export default function AssetGrid({
       add(asset, index);
       if (!wanted.size) break;
     }
-    const loaded = () =>
-      entries.length === selectedIds.size &&
-      entries.every(({ asset }) => !asset.isDirectory && isImage(asset, formats));
-    if (!wanted.size) return loaded() ? entries.sort((a, b) => a.index - b.index) : [];
-    if (entries.some(({ asset }) => asset.isDirectory || !isImage(asset, formats))) return [];
+    const photo = ({ asset }: GridAsset) => !asset.isDirectory && isImage(asset, formats);
+    const finish = () => {
+      if (!forAb && (entries.length !== selectedIds.size || !entries.every(photo))) return [];
+      return entries.filter(photo).sort((a, b) => a.index - b.index);
+    };
+    if (!wanted.size) return finish();
+    if (!forAb && !entries.every(photo)) return [];
     const version = requestVersion.current;
     const filter = { ...params, offset: 0, limit: 1 } satisfies import("../bindings/AssetFilter").AssetFilter;
     const current = () => version === requestVersion.current && currentSelection.current === selectedIds;
     if (params.sort !== "similarity" && !["ai", "series", "people"].includes(params.kind)) {
-      await Promise.all(
-        [...wanted].map(async (id) => {
+      const ids = [...wanted];
+      for (let offset = 0; offset < ids.length && current(); offset += 24) {
+        await Promise.all(ids.slice(offset, offset + 24).map(async (id) => {
           const index = await invoke<number | null>("locate_asset", { filter, id });
           if (index === null || !current()) return;
           const { items } = await invoke<Page>("get_assets", {
             filter: { ...filter, offset: index } satisfies import("../bindings/AssetFilter").AssetFilter,
           });
           if (items[0]?.id === id) add(items[0], index);
-        }),
-      );
+        }));
+      }
     } else {
       for (let offset = 0; wanted.size && current(); offset += 500) {
         const page = await invoke<Page>("get_assets", {
@@ -583,7 +588,7 @@ export default function AssetGrid({
         if (offset + page.items.length >= page.total || !page.items.length) break;
       }
     }
-    return current() && loaded() ? entries.sort((a, b) => a.index - b.index) : [];
+    return current() ? finish() : [];
   }, [formats, params, selectedIds]);
   useEffect(() => {
     if (selectedIds.size < 2 || selectedIds.size > 4) return;
@@ -603,6 +608,19 @@ export default function AssetGrid({
     const key = paramsKeyRef.current;
     const entries = await resolveComparison().catch(() => []);
     if (currentSelection.current === selectedIds && paramsKeyRef.current === key) onCompare(entries);
+  };
+  const abSelection = () => {
+    const key = paramsKeyRef.current;
+    const version = requestVersion.current;
+    onAbSelect(selectedIds.size, async () => {
+      const entries = (await resolveComparison(true)).filter(
+        ({ asset }) => asset.path && !asset.offline && !asset.missing && asset.quarantinedAt == null,
+      );
+      const available = await invoke<boolean[]>("available_ab_photos", { paths: entries.map(({ asset }) => asset.path) });
+      if (currentSelection.current !== selectedIds || paramsKeyRef.current !== key || requestVersion.current !== version)
+        return null;
+      return entries.filter((_, index) => available[index]);
+    });
   };
   const fetchIds = async (extra: Record<string, unknown> = {}) => {
     const ids: number[] = [];
@@ -666,10 +684,14 @@ export default function AssetGrid({
   };
   const onKeyDown = async (event: KeyboardEvent<HTMLDivElement>) => {
     if (document.activeElement !== event.currentTarget || event.altKey) return;
-    if (!event.ctrlKey && !event.metaKey && !event.shiftKey && event.key.toLowerCase() === "c") {
+    const key = event.key.toLowerCase();
+    if (!event.ctrlKey && !event.metaKey && !event.shiftKey && (key === "c" || key === "b")) {
       event.preventDefault();
       event.stopPropagation();
-      if (!event.repeat) void compareSelection();
+      if (!event.repeat) {
+        if (key === "c") void compareSelection();
+        else abSelection();
+      }
       return;
     }
     if (event.key === "Enter") {
@@ -936,6 +958,7 @@ export default function AssetGrid({
                     comparisonOpen={comparisonOpen}
                     onWriteIptc={onWriteIptc}
                     onCompare={() => void compareSelection()}
+                    onAbSelect={abSelection}
                     canCompare={selectedIds.has(asset.id) && comparisonSelection === selectedIds}
                     onClick={(e) => void handleTileClick(e, asset, index)}
                     onContextMenu={() => {
@@ -995,6 +1018,7 @@ function AssetTile({
   readOnly,
   comparisonOpen,
   onCompare,
+  onAbSelect,
   canCompare,
   onWriteIptc,
 }: {
@@ -1038,6 +1062,7 @@ function AssetTile({
   readOnly: boolean;
   comparisonOpen: boolean;
   onCompare: () => void;
+  onAbSelect: () => void;
   canCompare: boolean;
   onWriteIptc: (ids: number[]) => void;
 }) {
@@ -1402,6 +1427,7 @@ function AssetTile({
           aiReason={aiReason}
           onOpen={onDoubleClick}
           onCompare={onCompare}
+          onAbSelect={selectedIds.has(asset.id) && selectedIds.size >= 2 ? onAbSelect : undefined}
           canCompare={canCompare}
           onWriteIptc={onWriteIptc}
           onOpenThumbnailInfo={onOpenThumbnailInfo}

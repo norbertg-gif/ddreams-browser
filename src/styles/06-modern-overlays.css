@@ -603,3 +603,105 @@ body:has(.compare-overlay) > .tile-context-menu {
   background: none;
   border: 0;
 }
+.ab-overlay {
+  outline: none;
+}
+
+.ab-overlay .compare-bar {
+  flex-wrap: wrap;
+}
+
+.ab-overlay .compare-canvas {
+  cursor: pointer;
+}
+
+.ab-overlay .compare-caption {
+  flex: 0 1 auto;
+  min-height: 64px;
+  max-height: 35%;
+}
+
+.ab-gear {
+  position: relative;
+}
+
+.ab-info-options {
+  position: absolute;
+  right: 0;
+  top: 100%;
+  z-index: 2;
+  display: grid;
+  gap: 5px;
+  min-width: max-content;
+  margin: 0;
+  padding: 8px 12px 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+}
+
+.ab-different {
+  color: var(--text);
+  background: var(--panel2);
+  box-shadow: inset 0 -2px var(--accent);
+  padding: 1px 3px;
+}
+
+.ab-start {
+  align-self: center;
+  margin: auto;
+}
+
+.ab-start input {
+  width: 100%;
+}
+
+.ab-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px;
+}
+
+.ab-results {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 0 12px;
+}
+
+.ab-thumbnails h2 {
+  font-size: 1em;
+}
+
+.ab-thumbnails ul {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+  gap: 8px;
+  padding: 0;
+  list-style: none;
+}
+
+.ab-thumbnails li {
+  min-width: 0;
+}
+
+.ab-thumbnails img {
+  display: block;
+  width: 100%;
+  height: 84px;
+  object-fit: contain;
+  background: var(--panel);
+}
+
+.ab-thumbnails li span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ab-error {
+  margin: 0 12px;
+}

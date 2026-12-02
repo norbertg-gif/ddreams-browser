@@ -42,7 +42,7 @@ type KeyboardShortcutsOptions = {
     | "dropFiles"
     | "folderAction"
   >;
-  viewerState: Pick<ReturnType<typeof useViewer>, "viewer" | "comparison" | "viewerMenuOpen">;
+  viewerState: Pick<ReturnType<typeof useViewer>, "viewer" | "comparison" | "abSelection" | "viewerMenuOpen">;
   listing: Pick<ReturnType<typeof useListingRefresh>, "refresh">;
   assetValues: Pick<ReturnType<typeof useAssetValues>, "setAssetValues">;
   gridSelection: Pick<ReturnType<typeof useGridSelection>, "selectTaggedInView">;
@@ -74,13 +74,13 @@ export function useKeyboardShortcuts({
     dropFiles,
     folderAction,
   } = files;
-  const { viewer, comparison, viewerMenuOpen } = viewerState;
+  const { viewer, comparison, abSelection, viewerMenuOpen } = viewerState;
   const { refresh } = listing;
   const { setAssetValues } = assetValues;
   const { selectTaggedInView } = gridSelection;
   useEffect(() => {
     const key = (e: globalThis.KeyboardEvent) => {
-      if (comparison) return;
+      if (comparison || abSelection) return;
       if (e.key === "Shift") window.__ddreamsShift = true;
       if (viewerMenuOpen && e.key.startsWith("Arrow")) {
         e.preventDefault();
@@ -219,7 +219,7 @@ export function useKeyboardShortcuts({
     };
     const zoomer = (e: Event) => setZoom((v) => Math.max(80, Math.min(400, v + (e as CustomEvent<number>).detail)));
     const mouse = (e: globalThis.MouseEvent) => {
-      if (comparison) return;
+      if (comparison || abSelection) return;
       if (e.button === 3) {
         e.preventDefault();
         travel(historyIndex - 1);
@@ -258,5 +258,6 @@ export function useKeyboardShortcuts({
     editors,
     viewerMenuOpen,
     comparison,
+    abSelection,
   ]);
 }

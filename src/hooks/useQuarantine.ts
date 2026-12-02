@@ -199,12 +199,18 @@ export function useQuarantine({
   const requestQuarantineMove = (ids: number[]) => {
     if (!appInfo?.readonly && !quarantineBusy) setQuarantineConfirm({ ids, action: "move" });
   };
-  const runQuarantine = async (command: string, args: Record<string, unknown>) => {
-    if (quarantineRunning.current) return;
+  const runQuarantine = async (command: string, args: Record<string, unknown>, beforeMove?: () => Promise<void>) => {
+    if (quarantineRunning.current) {
+      if (beforeMove) throw new Error("Počkaj, kým sa dokončí prebiehajúca operácia karantény.");
+      return;
+    }
     quarantineRunning.current = true;
     setQuarantineBusy(true);
-    setOperationProgress("Spracúvam karanténu…");
+    let started = false;
     try {
+      if (beforeMove) await beforeMove();
+      started = true;
+      setOperationProgress("Spracúvam karanténu…");
       const result = await invoke<QuarantineOutcome>(command, args);
       const summary = [
         result.moved && `Presunuté do karantény: ${result.moved}`,
@@ -249,6 +255,7 @@ export function useQuarantine({
       setQuarantineFailures(result.failures);
       window.setTimeout(() => setToast(""), 8000);
     } catch (error) {
+      if (!started) throw error;
       setToast(String(error));
       setQuarantineFailures([String(error)]);
     } finally {
@@ -256,7 +263,7 @@ export function useQuarantine({
         setQuarantineReview(null);
         setReviewInGrid(false);
       }
-      setOperationProgress("");
+      if (started) setOperationProgress("");
       quarantineRunning.current = false;
       setQuarantineBusy(false);
     }

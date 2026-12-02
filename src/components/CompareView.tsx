@@ -1,4 +1,4 @@
-import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
+import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { Editor } from "../editors";
 import { readStored, writeStored } from "../storage";
@@ -39,10 +39,10 @@ type Props = {
   onFindSimilar: (asset: Asset) => void;
 };
 
-type Camera = { x: number; y: number; zoom: { pixels: number } | null };
+export type Camera = { x: number; y: number; zoom: { pixels: number } | null };
 type Size = { width: number; height: number };
-type PaneHandle = { zoom: (factor: number) => void; focus: () => void };
-const fit: Camera = { x: 0.5, y: 0.5, zoom: null };
+export type PaneHandle = { zoom: (factor: number) => void; focus: () => void };
+export const fit: Camera = { x: 0.5, y: 0.5, zoom: null };
 const labels = ["Red", "Yellow", "Green", "Blue", "Purple", "Gray"];
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
@@ -172,19 +172,24 @@ type PaneProps = {
   camera: Camera;
   onCamera: (camera: Camera) => void;
   onActivate: () => void;
-  onContextMenu: (event: React.MouseEvent) => void;
+  onContextMenu?: (event: React.MouseEvent) => void;
   onDrop?: () => void;
   quality?: AssetQuality;
   faces?: FaceInfo[];
-  sharpest: boolean;
+  sharpest?: boolean;
+  onPick?: () => void;
+  captionExtra?: ReactNode;
 };
 
-function ComparePane({
+export function ComparePane({
   ref, asset, active, epoch, uiScale, queue, rawDecode, camera, onCamera, onActivate, onContextMenu, onDrop, quality, sharpest, faces,
+  onPick, captionExtra,
 }: PaneProps) {
   const canvas = useRef<HTMLDivElement>(null);
   const imageRef = useRef<HTMLImageElement>(null);
   const drag = useRef<{ clientX: number; clientY: number; x: number; y: number } | null>(null);
+  const pickGesture = useRef<{ pointerId: number; assetId: number; x: number; y: number; moved: boolean } | null>(null);
+  const pointerPick = useRef(false);
   const [viewport, setViewport] = useState<Size>({ width: 0, height: 0 });
   useLayoutEffect(() => {
     const element = canvas.current;
@@ -264,7 +269,7 @@ function ComparePane({
       onClick={event => { event.stopPropagation(); onDrop(); }}>×</button>}
     <div className="compare-canvas" ref={canvas} tabIndex={-1} aria-label={asset.name}
       onFocus={onActivate}
-      onDoubleClick={event => {
+      onDoubleClick={onPick ? undefined : event => {
         onActivate();
         if (camera.zoom || !width || !height) { onCamera(camera.zoom ? fit : { ...fit, zoom: { pixels: 1 } }); return; }
         // Zoom to 100 % around the clicked spot (e.g. the eyes), not the image centre.
@@ -274,15 +279,40 @@ function ComparePane({
         onCamera({ zoom: { pixels: 1 }, x: clamp(0.5 + px / width, 0, 1), y: clamp(0.5 + py / height, 0, 1) });
       }}
       onPointerDown={event => {
-        if (event.button !== 0) return;
+        if (event.button !== 0 || (onPick && !event.isPrimary)) return;
         onActivate();
         event.currentTarget.focus({ preventScroll: true });
-        if (!camera.zoom || !size) return;
-        drag.current = { clientX: event.clientX, clientY: event.clientY, x, y };
+        if (onPick) {
+          pointerPick.current = false;
+          pickGesture.current = { pointerId: event.pointerId, assetId: asset.id, x: event.clientX, y: event.clientY, moved: false };
+        }
+        if (camera.zoom && size) drag.current = { clientX: event.clientX, clientY: event.clientY, x, y };
+        else if (!onPick) return;
         event.currentTarget.setPointerCapture(event.pointerId);
       }}
-      onLostPointerCapture={() => { drag.current = null; }}
+      onLostPointerCapture={event => {
+        drag.current = null;
+        if (pickGesture.current?.pointerId === event.pointerId) pickGesture.current = null;
+      }}
+      onPointerUp={onPick ? event => {
+        const gesture = pickGesture.current;
+        if (!gesture || gesture.pointerId !== event.pointerId || event.button !== 0) return;
+        pointerPick.current = gesture.assetId === asset.id && !gesture.moved &&
+          Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) <= 5;
+        pickGesture.current = null;
+      } : undefined}
+      onClick={onPick ? () => {
+        // No event.detail check: quick clicks on successive pairs count as a double click and would be lost.
+        if (pointerPick.current) onPick();
+        pointerPick.current = false;
+      } : undefined}
       onPointerMove={event => {
+        if (onPick) {
+          const gesture = pickGesture.current;
+          if (!gesture || gesture.pointerId !== event.pointerId || gesture.assetId !== asset.id) return;
+          gesture.moved ||= Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) > 5;
+          if (!gesture.moved) return;
+        }
         if (!drag.current || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
         const dx = (event.clientX - drag.current.clientX) / uiScale;
         const dy = (event.clientY - drag.current.clientY) / uiScale;
@@ -304,12 +334,14 @@ function ComparePane({
     </div>
     <footer className="compare-caption">
       <strong title={asset.path ?? asset.name}>{asset.name}</strong>
-      <span title={"Hodnotenie " + rating + " z 5"}>{"★".repeat(rating) + "☆".repeat(5 - rating)}</span>
-      {asset.label && <span className="compare-label"><i style={{ backgroundColor: labelColor(asset.label) }} />{labelText(asset.label)}</span>}
-      {!!asset.tagged && <span>Označené</span>}
-      {asset.editPendingSince != null && <span>Na úpravu</span>}
-      {quality && <span>Ostrosť {quality.sharp.toLocaleString("sk-SK", { maximumFractionDigits: 2 })}{flags && " · " + flags}</span>}
-      {sharpest && <span className="compare-sharpest">najostrejšia</span>}
+      {onPick ? captionExtra : <>
+        <span title={"Hodnotenie " + rating + " z 5"}>{"★".repeat(rating) + "☆".repeat(5 - rating)}</span>
+        {asset.label && <span className="compare-label"><i style={{ backgroundColor: labelColor(asset.label) }} />{labelText(asset.label)}</span>}
+        {!!asset.tagged && <span>Označené</span>}
+        {asset.editPendingSince != null && <span>Na úpravu</span>}
+        {quality && <span>Ostrosť {quality.sharp.toLocaleString("sk-SK", { maximumFractionDigits: 2 })}{flags && " · " + flags}</span>}
+        {sharpest && <span className="compare-sharpest">najostrejšia</span>}
+      </>}
       <span className="compare-zoom">{size && Math.round(scale * pixelRatio * 100) + " %"}</span>
       {loading && <small>Načítavam plné rozlíšenie…</small>}
     </footer>

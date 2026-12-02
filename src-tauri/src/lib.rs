@@ -1,3 +1,4 @@
+mod ab_select;
 mod ai;
 mod commands;
 mod backup;
@@ -187,6 +188,8 @@ pub fn run() {
             quarantine::preview_quarantine_review,
             quarantine::execute_quarantine_review,
             quarantine::move_to_quarantine,
+            ab_select::available_ab_photos,
+            ab_select::record_ab_choices,
             quarantine::restore_from_quarantine,
             quarantine::get_quarantine_delete_info,
             quarantine::delete_from_quarantine,

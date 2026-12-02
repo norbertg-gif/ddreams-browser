@@ -36,6 +36,8 @@ type ViewerOptions = {
 export function useViewer({ setToast, grid }: ViewerOptions) {
   const [viewer, setViewer] = useState<{ asset: Asset; index: number } | null>(null);
   const [comparison, setComparison] = useState<ComparedPhoto[] | null>(null);
+  const [abSelection, setAbSelection] = useState<{ photos: GridAsset[]; skipped: number } | null>(null);
+  const closeAbSelection = useCallback(() => setAbSelection(null), []);
   const closeComparison = useCallback(() => setComparison(null), []);
   const closeIfCompared = useCallback((ids: number[]) => {
     setComparison((current) => (current?.some((photo) => ids.includes(photo.asset.id)) ? null : current));
@@ -116,6 +118,9 @@ export function useViewer({ setToast, grid }: ViewerOptions) {
     viewer,
     setViewer,
     comparison,
+    abSelection,
+    setAbSelection,
+    closeAbSelection,
     setComparison,
     closeComparison,
     closeIfCompared,
