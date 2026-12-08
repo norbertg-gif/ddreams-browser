@@ -1074,7 +1074,15 @@ function AssetTile({
   const [broken, setBroken] = useState(false);
   const [offline, setOffline] = useState(false);
   const [retry, setRetry] = useState(0);
+  // Real load failures (file exists, thumbnail still errors). Epoch races are not failures and must not use
+  // them up, otherwise a tile that was loading during two epoch bumps stays broken even after F5.
+  const failures = useRef(0);
+  const failed = useRef(false);
+  failed.current = broken || offline;
   useEffect(() => {
+    failures.current = 0;
+    // A failed tile asks again with the current epoch; an old one would only earn a 409 from the backend.
+    if (failed.current) setTileEpoch(epoch);
     setBroken(false);
     setOffline(false);
   }, [asset.id, asset.fileModified, asset.size, epoch]);
@@ -1309,11 +1317,20 @@ function AssetTile({
             onError={async () => {
               try {
                 const current = latestEpoch.current;
+                if (tileEpoch < current) {
+                  // The URL carried an older epoch, so the backend answered 409; that is not a failure.
+                  setTileEpoch(current);
+                  return;
+                }
                 const state = await invoke<import("../bindings/ThumbnailState").ThumbnailState>("get_thumbnail_state", {
                   assetId: asset.id,
                   epoch: current,
                 });
-                if (state === "stale" || (state === "ready" && retry < 2)) {
+                if (state === "stale") {
+                  setTileEpoch(latestEpoch.current);
+                  setRetry((v) => v + 1);
+                } else if (state === "ready" && failures.current < 2) {
+                  failures.current += 1;
                   setTileEpoch(latestEpoch.current);
                   setRetry((v) => v + 1);
                 } else if (state === "offline") setOffline(true);

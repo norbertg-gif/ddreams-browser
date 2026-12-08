@@ -69,7 +69,9 @@ impl PreviewChain {
     }
     /// Identifies which sources can produce previews; when it changes, cached "no preview" markers are stale.
     fn signature(&self) -> String {
-        self.sources.iter().map(|s| s.name()).collect::<Vec<_>>().join(",")
+        // "v2": markers written before locked/unfinished files were excluded may be wrong, so they are retried once.
+        let names = self.sources.iter().map(|s| s.name()).collect::<Vec<_>>().join(",");
+        format!("v2:{names}")
     }
     #[cfg(test)]
     pub fn with_sources(sources: Vec<Arc<dyn PreviewSource>>) -> Self {
@@ -805,6 +807,11 @@ impl ThumbService {
         let preview = match self.chain.preview(&request, self.formats.group(&ext)) {
             Ok(v) => v,
             Err(ThumbnailError::Unsupported) => {
+                // A file that is locked or still being written fails every source too. Remembering that as
+                // "no preview" would hide its thumbnail for good, even after F5, so only settled files get a marker.
+                if !settled_file(&request.path) {
+                    return Err(ThumbnailError::Unavailable);
+                }
                 std::fs::create_dir_all(&directory).map_err(|_| ThumbnailError::Unavailable)?;
                 let _ = std::fs::write(&miss_file, self.chain.signature());
                 return Err(ThumbnailError::Unsupported);
@@ -1079,6 +1086,17 @@ pub fn cache_key(path: &str, size: u32, modified: u128, length: u64) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
+/// True when a file can be opened and was not modified in the last minute, so a failed preview is final.
+fn settled_file(path: &Path) -> bool {
+    const SETTLE: std::time::Duration = std::time::Duration::from_secs(60);
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    file.metadata()
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age >= SETTLE)
+}
+
 fn miss_marker_matches(path: &Path, signature: &str) -> bool {
     std::fs::read_to_string(path).is_ok_and(|value| value == signature)
 }
@@ -1397,6 +1415,26 @@ mod tests {
         assert!(!dir.join(format!("{}.12.3.tmp", "b".repeat(64))).exists());
         assert!(dir.join("notes.txt").exists());
         assert!(dir.join("tile-exif").is_dir());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn only_settled_files_count_as_without_preview() {
+        let dir = temp_dir("settled");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("photo.tif");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(!settled_file(&file), "a file written just now may still be in progress");
+        std::fs::OpenOptions::new().write(true).open(&file).unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120)).unwrap();
+        assert!(settled_file(&file));
+        assert!(!settled_file(&dir.join("missing.tif")));
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+            assert!(!settled_file(&file), "a locked file is not a final failure");
+            drop(lock);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
     #[test]
