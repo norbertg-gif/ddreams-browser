@@ -1,5 +1,5 @@
 use crate::{db::Db, formats::FormatTable};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -45,16 +45,26 @@ pub struct GroupValue {
     pub label: String,
     pub count: i64,
 }
+#[derive(Default, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "./"))]
+pub struct GpsPoints {
+    pub ids: Vec<i64>,
+    pub lat: Vec<f64>,
+    pub lon: Vec<f64>,
+}
 pub struct ExifIndex {
     path: PathBuf,
     catalog: PathBuf,
     tool: PathBuf,
     formats: Arc<FormatTable>,
     progress: Mutex<Progress>,
+    gps_changed: Mutex<Option<tauri::ipc::Channel<()>>>,
 }
 
-const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS exif_index(asset_id INTEGER PRIMARY KEY,path TEXT NOT NULL,size REAL,modified TEXT,camera TEXT,lens TEXT,iso INTEGER,aperture REAL,exposure REAL,focal INTEGER,ext TEXT,bucket INTEGER,scanned_at TEXT DEFAULT CURRENT_TIMESTAMP);";
-const GROUPS: [(&str, &str, &str, &str); 8] = [
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS exif_index(asset_id INTEGER PRIMARY KEY,path TEXT NOT NULL,size REAL,modified TEXT,camera TEXT,lens TEXT,iso INTEGER,aperture REAL,exposure REAL,focal INTEGER,ext TEXT,bucket INTEGER,scanned_at TEXT DEFAULT CURRENT_TIMESTAMP,lat REAL,lon REAL,alt REAL,gps INTEGER,v INTEGER);";
+const ROW_VERSION: i64 = 1;
+const GROUPS: [(&str, &str, &str, &str); 9] = [
     ("camera", "Fotoaparát", "camera", "camera COLLATE NOCASE"),
     ("lens", "Objektív", "lens", "lens COLLATE NOCASE"),
     ("iso", "ISO", "iso", "iso"),
@@ -63,6 +73,7 @@ const GROUPS: [(&str, &str, &str, &str); 8] = [
     ("focal", "Ohnisková vzdialenosť", "focal", "focal"),
     ("ext", "Typ súboru", "ext", "ext COLLATE NOCASE"),
     ("bucket", "Veľkosť súboru", "bucket", "bucket"),
+    ("gps", "Poloha", "gps", "gps DESC"),
 ];
 fn camera(make: Option<&str>, model: Option<&str>) -> Option<String> {
     let make = make.unwrap_or("").trim();
@@ -180,17 +191,46 @@ fn string(v: &Value, k: &str) -> Option<String> {
         .map(str::to_owned)
 }
 fn number(v: &Value, k: &str) -> Option<f64> {
+    raw_number(v, k).filter(|x| x.is_finite() && *x > 0.0)
+}
+fn raw_number(v: &Value, k: &str) -> Option<f64> {
     v.get(k)
         .and_then(|x| x.as_f64().or_else(|| x.as_str()?.parse().ok()))
-        .filter(|x| x.is_finite() && *x > 0.0)
+}
+fn normalize_gps(v: &Value) -> Option<(f64, f64, Option<f64>)> {
+    let signed = |value: f64, below: bool| if below { -value.abs() } else { value };
+    let has_ref = |key: &str, direction: &str| string(v, key).is_some_and(|s| s.eq_ignore_ascii_case(direction));
+    let lat = signed(raw_number(v, "GPSLatitude")?, has_ref("GPSLatitudeRef", "S"));
+    let lon = signed(raw_number(v, "GPSLongitude")?, has_ref("GPSLongitudeRef", "W"));
+    if !lat.is_finite() || !lon.is_finite() || lat.abs() > 90.0 || lon.abs() > 180.0 || (lat == 0.0 && lon == 0.0) {
+        return None;
+    }
+    let alt = raw_number(v, "GPSAltitude")
+        .filter(|x| x.is_finite())
+        .map(|x| signed(x, raw_number(v, "GPSAltitudeRef") == Some(1.0)));
+    Some((lat, lon, alt))
 }
 fn index_open(path: &Path) -> Result<Connection, String> {
-    let conn = Connection::open(path).map_err(|e| e.to_string())?;
+    let mut conn = Connection::open(path).map_err(|e| e.to_string())?;
     conn.busy_timeout(Duration::from_secs(3)).map_err(|e| e.to_string())?;
     conn.execute_batch("PRAGMA journal_mode=WAL;")
         .map_err(|e| e.to_string())?;
-    conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+    migrate(&mut conn).map_err(|e| e.to_string())?;
     Ok(conn)
+}
+fn migrate(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(SCHEMA)?;
+    let columns = {
+        let mut stmt = tx.prepare("PRAGMA table_info(exif_index)")?;
+        stmt.query_map([], |r| r.get::<_, String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (name, ty) in [("lat", "REAL"), ("lon", "REAL"), ("alt", "REAL"), ("gps", "INTEGER"), ("v", "INTEGER")] {
+        if !columns.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+            tx.execute(&format!("ALTER TABLE exif_index ADD COLUMN {name} {ty}"), [])?;
+        }
+    }
+    tx.commit()
 }
 impl ExifIndex {
     pub fn new(catalog: PathBuf, tool: PathBuf, formats: Arc<FormatTable>, db: &Db) -> Arc<Self> {
@@ -201,6 +241,7 @@ impl ExifIndex {
             tool,
             formats,
             progress: Mutex::new(Progress::default()),
+            gps_changed: Mutex::new(None),
         });
         match index_open(&path).and_then(|_| {
             db.lock()
@@ -234,6 +275,32 @@ impl ExifIndex {
         let groups = group_query(&conn)?;
         Ok((groups, self.progress.lock().map_err(|e| e.to_string())?.clone()))
     }
+    pub fn gps_points(&self, on_change: Option<tauri::ipc::Channel<()>>) -> Result<GpsPoints, String> {
+        if let Some(channel) = on_change {
+            *self.gps_changed.lock().map_err(|e| e.to_string())? = Some(channel);
+        }
+        let conn = Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| e.to_string())?;
+        conn.busy_timeout(Duration::from_secs(3)).map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT asset_id,lat,lon FROM exif_index WHERE gps=1")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        let mut points = GpsPoints::default();
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            points.ids.push(row.get(0).map_err(|e| e.to_string())?);
+            points.lat.push(row.get(1).map_err(|e| e.to_string())?);
+            points.lon.push(row.get(2).map_err(|e| e.to_string())?);
+        }
+        Ok(points)
+    }
+    // Each snapshot can subscribe once to the next committed index change.
+    fn notify_gps_changed(&self) {
+        let channel = self.gps_changed.lock().unwrap().take();
+        if let Some(channel) = channel {
+            let _ = channel.send(());
+        }
+    }
     fn scan(&self) -> Result<(), String> {
         let catalog = Connection::open_with_flags(&self.catalog, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| e.to_string())?;
@@ -256,16 +323,15 @@ impl ExifIndex {
         let mut conn = index_open(&self.path)?;
         let old = {
             let mut s = conn
-                .prepare("SELECT asset_id,path,size,modified FROM exif_index")
+                .prepare("SELECT asset_id,path,size,modified,v FROM exif_index")
                 .map_err(|e| e.to_string())?;
             let rows = s
                 .query_map([], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
                         (
-                            r.get::<_, String>(1)?,
-                            r.get::<_, Option<f64>>(2)?,
-                            r.get::<_, Option<String>>(3)?,
+                            (r.get::<_, String>(1)?, r.get::<_, Option<f64>>(2)?, r.get::<_, Option<String>>(3)?),
+                            r.get::<_, Option<i64>>(4)?,
                         ),
                     ))
                 })
@@ -275,20 +341,26 @@ impl ExifIndex {
         let ids = assets.iter().map(|a| a.id).collect::<std::collections::HashSet<_>>();
         {
             let tx = conn.transaction().map_err(|e| e.to_string())?;
+            let mut removed = 0;
             for id in old.keys().filter(|id| !ids.contains(id)) {
-                tx.execute("DELETE FROM exif_index WHERE asset_id=?", [id])
+                removed += tx.execute("DELETE FROM exif_index WHERE asset_id=?", [id])
                     .map_err(|e| e.to_string())?;
             }
             tx.commit().map_err(|e| e.to_string())?;
+            if removed > 0 {
+                self.notify_gps_changed();
+            }
         }
         let mut todo = Vec::new();
         let mut done = 0;
         let mut stale = Vec::new();
         for a in assets.iter() {
-            if same(a, old.get(&a.id).cloned()) {
+            let previous = old.get(&a.id);
+            let unchanged = same(a, previous.map(|(metadata, _)| metadata.clone()));
+            if unchanged && previous.is_some_and(|(_, v)| v.unwrap_or_default() >= ROW_VERSION) {
                 done += 1
             } else {
-                if old.contains_key(&a.id) {
+                if previous.is_some() && !unchanged {
                     stale.push(a.id)
                 }
                 if Path::new(&a.path).is_file() {
@@ -296,13 +368,14 @@ impl ExifIndex {
                 }
             }
         }
-        {
+        if !stale.is_empty() {
             let tx = conn.transaction().map_err(|e| e.to_string())?;
             for id in stale {
                 tx.execute("DELETE FROM exif_index WHERE asset_id=?", [id])
                     .map_err(|e| e.to_string())?;
             }
             tx.commit().map_err(|e| e.to_string())?;
+            self.notify_gps_changed();
         }
         *self.progress.lock().unwrap() = Progress {
             done,
@@ -322,12 +395,16 @@ impl ExifIndex {
                     None => &Value::Null,
                 };
                 let row = index_values(v);
-                tx.execute("INSERT OR REPLACE INTO exif_index(asset_id,path,size,modified,camera,lens,iso,aperture,exposure,focal,ext,bucket) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                    params![a.id,a.path,a.size,a.modified,row.camera,row.lens,row.iso,row.aperture,row.exposure,row.focal,a.ext.to_lowercase(),a.size.filter(|x|*x>=0.0).map(bucket)]).map_err(|e|e.to_string())?;
+                let gps = i64::from(row.lat.is_some());
+                tx.execute("INSERT OR REPLACE INTO exif_index(asset_id,path,size,modified,camera,lens,iso,aperture,exposure,focal,ext,bucket,lat,lon,alt,gps,v) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    params![a.id,a.path,a.size,a.modified,row.camera,row.lens,row.iso,row.aperture,row.exposure,row.focal,a.ext.to_lowercase(),a.size.filter(|x|*x>=0.0).map(bucket),row.lat,row.lon,row.alt,gps,ROW_VERSION]).map_err(|e|e.to_string())?;
                 count += 1;
             }
             tx.commit().map_err(|e| e.to_string())?;
             self.progress.lock().unwrap().done += count;
+            if count > 0 {
+                self.notify_gps_changed();
+            }
             if let Some(error) = error {
                 return Err(error);
             }
@@ -348,6 +425,12 @@ pub(crate) const INDEX_TAGS: &[&str] = &[
     "Aperture",
     "ExposureTime",
     "FocalLength",
+    "GPSLatitude",
+    "GPSLatitudeRef",
+    "GPSLongitude",
+    "GPSLongitudeRef",
+    "GPSAltitude",
+    "GPSAltitudeRef",
 ];
 
 #[derive(Serialize)]
@@ -358,11 +441,15 @@ pub(crate) struct IndexValues {
     aperture: Option<f64>,
     exposure: Option<f64>,
     focal: Option<i64>,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    alt: Option<f64>,
 }
 
 pub(crate) fn index_values(v: &Value) -> IndexValues {
     let make = string(v, "Make");
     let model = string(v, "Model");
+    let (lat, lon, alt) = normalize_gps(v).map_or((None, None, None), |(lat, lon, alt)| (Some(lat), Some(lon), alt));
     IndexValues {
         camera: camera(make.as_deref(), model.as_deref()),
         lens: [string(v, "LensModel"), string(v, "LensID"), string(v, "Lens")]
@@ -373,6 +460,9 @@ pub(crate) fn index_values(v: &Value) -> IndexValues {
         aperture: number(v, "FNumber").or_else(|| number(v, "Aperture")).map(aperture),
         exposure: number(v, "ExposureTime").map(|x| if x < 1.0 { 1.0 / (1.0 / x).round().max(1.0) } else { x }),
         focal: number(v, "FocalLength").map(|x| x.round() as i64),
+        lat,
+        lon,
+        alt,
     }
 }
 
@@ -461,6 +551,7 @@ fn group_query(conn: &Connection) -> Result<Vec<Group>, String> {
                 "exposure" => exposure_label(r.get::<_, i64>(0).unwrap()),
                 "focal" => range_label(&FOCAL_BOUNDS, r.get::<_, i64>(0).unwrap(), " mm"),
                 "bucket" => bucket_label(r.get::<_, i64>(0).unwrap()).to_string(),
+                "gps" => if r.get::<_, i64>(0).unwrap() == 1 { "Má GPS" } else { "Nemá GPS" }.into(),
                 _ => match raw {
                     rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
                     rusqlite::types::ValueRef::Integer(n) => n.to_string(),
@@ -494,6 +585,7 @@ fn group_query(conn: &Connection) -> Result<Vec<Group>, String> {
 mod tests {
     use super::*;
     use rusqlite::OptionalExtension;
+    use serde_json::json;
     #[test]
     fn normalization() {
         assert_eq!(
@@ -559,6 +651,60 @@ mod tests {
         let g = group_query(&c).unwrap();
         assert_eq!(g[0].values[0].count, 2);
         assert_eq!(g[1].values[0].count, 2);
+    }
+    #[test]
+    fn gps_normalization() {
+        assert_eq!(
+            normalize_gps(&json!({"GPSLatitude": 48.5, "GPSLatitudeRef": "N", "GPSLongitude": 17.25, "GPSLongitudeRef": "E", "GPSAltitude": 0})),
+            Some((48.5, 17.25, Some(0.0)))
+        );
+        assert_eq!(
+            normalize_gps(&json!({"GPSLatitude": "48.5", "GPSLatitudeRef": "S", "GPSLongitude": 17.25, "GPSLongitudeRef": "W", "GPSAltitude": 12, "GPSAltitudeRef": "1"})),
+            Some((-48.5, -17.25, Some(-12.0)))
+        );
+        assert_eq!(
+            normalize_gps(&json!({"GPSLatitude": -48.5, "GPSLatitudeRef": "S", "GPSLongitude": -17.25, "GPSLongitudeRef": "E", "GPSAltitude": -12, "GPSAltitudeRef": 1})),
+            Some((-48.5, -17.25, Some(-12.0)))
+        );
+        assert_eq!(normalize_gps(&json!({"GPSLatitude": 0, "GPSLongitude": -180})), Some((0.0, -180.0, None)));
+        for invalid in [
+            json!({"GPSLatitude": 0, "GPSLongitude": 0}),
+            json!({"GPSLatitude": -91, "GPSLongitude": 17}),
+            json!({"GPSLatitude": 48, "GPSLongitude": 181}),
+            json!({"GPSLatitude": 48}),
+            json!({"GPSLongitude": 17}),
+            json!({"GPSLatitude": "NaN", "GPSLongitude": 17}),
+            json!({"GPSLatitude": 48, "GPSLongitude": "inf"}),
+        ] {
+            assert_eq!(normalize_gps(&invalid), None);
+        }
+    }
+    #[test]
+    fn gps_grouping() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch("INSERT INTO exif_index(asset_id,path,gps,v) VALUES(1,'a',1,1),(2,'b',0,1),(3,'c',0,1),(4,'d',NULL,NULL)").unwrap();
+        let g = group_query(&c).unwrap();
+        let group = g.iter().find(|g| g.key == "gps").unwrap();
+        assert_eq!(group.name, "Poloha");
+        let values = group.values.iter().map(|v| (v.value.as_str(), v.label.as_str(), v.count)).collect::<Vec<_>>();
+        assert_eq!(values, [("1", "Má GPS", 1), ("0", "Nemá GPS", 2)]);
+        let n: i64 = c
+            .query_row(&format!("SELECT count(*) FROM exif_index WHERE {}=?", field("gps").unwrap()), ["0"], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2);
+    }
+    #[test]
+    fn gps_migration_preserves_rows() {
+        let mut c = Connection::open_in_memory().unwrap();
+        let old_schema = SCHEMA.split(",lat REAL").next().unwrap();
+        c.execute_batch(&format!("{old_schema}); INSERT INTO exif_index(asset_id,path,camera) VALUES(1,'a','Canon');")).unwrap();
+        migrate(&mut c).unwrap();
+        migrate(&mut c).unwrap();
+        let old: (String, Option<i64>, Option<i64>) = c
+            .query_row("SELECT camera,gps,v FROM exif_index WHERE asset_id=1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap();
+        assert_eq!(old, ("Canon".into(), None, None));
     }
     #[test]
     fn ranged_groups() {

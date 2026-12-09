@@ -85,6 +85,7 @@ type Props = {
   onViewport: () => void;
   filters?: ViewFilters;
   overlayMode?: number;
+  gpsIds: ReadonlySet<number>;
   hoverMode?: "off" | "hover" | "shift";
   includeChildren: boolean;
   formats: FormatTable;
@@ -132,6 +133,7 @@ export default function AssetGrid({
   onViewport,
   filters = {},
   overlayMode = 2,
+  gpsIds,
   hoverMode = "shift",
   includeChildren,
   refreshToken = 0,
@@ -943,6 +945,7 @@ export default function AssetGrid({
                     shiftDown={shiftDown}
                     dismissTilePopup={dismissTilePopup}
                     overlayMode={overlayMode}
+                    hasGps={gpsIds.has(asset.id)}
                     hoverMode={hoverMode}
                     formats={formats}
                     infoFields={thumbnailInfo.fields}
@@ -1001,6 +1004,7 @@ function AssetTile({
   onContextMenu,
   onDoubleClick,
   overlayMode,
+  hasGps,
   hoverMode,
   selectedIds,
   shiftDown,
@@ -1044,6 +1048,7 @@ function AssetTile({
   onContextMenu: () => void;
   onDoubleClick: () => void;
   overlayMode: number;
+  hasGps: boolean;
   hoverMode: "off" | "hover" | "shift";
   formats: FormatTable;
   infoFields: ThumbnailInfoConfig["fields"];
@@ -1399,6 +1404,14 @@ function AssetTile({
             title={`Farebný štítok: ${labelText(label)}`}
             style={{ backgroundColor: labelColor(label) }}
           />
+        )}
+        {overlayMode > 0 && hasGps && !asset.isDirectory && (
+          <span className="gps-badge" title="Má GPS polohu">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+              <path d="M12.5 6c0 3-4.5 8-4.5 8S3.5 9 3.5 6a4.5 4.5 0 1 1 9 0Z" />
+              <circle cx="8" cy="6" r="1.4" />
+            </svg>
+          </span>
         )}
         {overlayMode > 0 && qualityReasons.length > 0 && (
           <span className="quality-badge" title={qualityReasons.join(", ")}>

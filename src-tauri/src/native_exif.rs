@@ -8,9 +8,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const IFD0_TAGS: &[u16] = &[0x010f, 0x0110, 0x8769];
+const IFD0_TAGS: &[u16] = &[0x010f, 0x0110, 0x8769, 0x8825];
 const EXIF_TAGS: &[u16] = &[0x829a, 0x829d, 0x8827, 0x9003, 0x9202, 0x920a, 0xa434];
+const GPS_TAGS: &[u16] = &[1, 2, 3, 4, 5, 6];
 const EXIF_IFD: u16 = 0x8769;
+const GPS_IFD: u16 = 0x8825;
 
 #[derive(Clone, Copy)]
 struct ByteOrder {
@@ -84,32 +86,32 @@ fn compact_tiff(
     file: &mut BufReader<File>,
     mut header: [u8; 8],
     order: ByteOrder,
+    gps: bool,
 ) -> Option<Vec<u8>> {
     let offset = order.u32(header[4..].try_into().ok()?);
     let mut primary = selected_entries(file, offset, order, IFD0_TAGS)?;
-    let exif_offset = 8 + 2 + 12 * primary.len() as u32 + 4;
-    let pointer = primary
-        .iter_mut()
-        .find(|entry| order.u16([entry[0], entry[1]]) == EXIF_IFD);
-    let sub = if let Some(pointer) = pointer {
-        if order.u16(pointer[2..4].try_into().ok()?) != 4
-            || order.u32(pointer[4..8].try_into().ok()?) != 1
-        {
-            return None;
+    if !gps {
+        primary.retain(|entry| order.u16([entry[0], entry[1]]) != GPS_IFD);
+    }
+    let mut data_offset = 8 + 2 + 12 * primary.len() as u32 + 4;
+    let mut sub = Vec::new();
+    for (tag, tags) in [(EXIF_IFD, EXIF_TAGS), (GPS_IFD, GPS_TAGS)] {
+        if let Some(pointer) = primary.iter_mut().find(|entry| order.u16([entry[0], entry[1]]) == tag) {
+            if order.u16(pointer[2..4].try_into().ok()?) != 4
+                || order.u32(pointer[4..8].try_into().ok()?) != 1
+            {
+                return None;
+            }
+            let offset = order.u32(pointer[8..].try_into().ok()?);
+            let entries = selected_entries(file, offset, order, tags)?;
+            pointer[8..].copy_from_slice(&order.encode32(data_offset));
+            data_offset += 2 + 12 * entries.len() as u32 + 4;
+            sub.push(entries);
         }
-        let offset = order.u32(pointer[8..].try_into().ok()?);
-        pointer[8..].copy_from_slice(&order.encode32(exif_offset));
-        Some(selected_entries(file, offset, order, EXIF_TAGS)?)
-    } else {
-        None
-    };
+    }
     header[4..].copy_from_slice(&order.encode32(8));
     let mut block = header.to_vec();
     let mut data = Vec::new();
-    let data_offset = exif_offset
-        + sub
-            .as_ref()
-            .map_or(0, |entries| 2 + 12 * entries.len() as u32 + 4);
     for entries in std::iter::once(primary).chain(sub) {
         block.extend(order.encode16(entries.len() as u16));
         for mut entry in entries {
@@ -140,7 +142,7 @@ fn compact_tiff(
     Some(block)
 }
 
-fn read_exif(path: &Path) -> Option<Exif> {
+fn read_exif(path: &Path, gps: bool) -> Option<Exif> {
     let mut file = BufReader::new(File::open(path).ok()?);
     let mut header = [0; 8];
     file.read_exact(&mut header).ok()?;
@@ -151,7 +153,7 @@ fn read_exif(path: &Path) -> Option<Exif> {
                 little: header[0] == b'I',
             };
             reader
-                .read_raw(compact_tiff(&mut file, header, order)?)
+                .read_raw(compact_tiff(&mut file, header, order, gps)?)
                 .ok()
         }
         _ => {
@@ -182,6 +184,17 @@ fn rational(exif: &Exif, tag: Tag) -> Option<f64> {
     format!("{value:.9e}").parse().ok()
 }
 
+fn gps_coordinate(exif: &Exif, tag: Tag) -> Option<f64> {
+    let ExifValue::Rational(values) = &exif.get_field(tag, In::PRIMARY)?.value else {
+        return None;
+    };
+    let [degrees, minutes, seconds] = values.as_slice() else {
+        return None;
+    };
+    let value = degrees.to_f64() + minutes.to_f64() / 60.0 + seconds.to_f64() / 3600.0;
+    value.is_finite().then_some(value)
+}
+
 fn iso(exif: &Exif) -> Option<u32> {
     // Saturated or missing legacy ISO may require ExifTool's sensitivity or maker-note rules.
     let iso = &exif
@@ -208,7 +221,7 @@ fn exposure(value: f64) -> String {
 }
 
 pub fn read(path: &Path, tags: &[&str], numeric: bool) -> Option<Value> {
-    let exif = read_exif(path)?;
+    let exif = read_exif(path, numeric && tags.iter().any(|tag| tag.starts_with("GPS")))?;
     let mut result = Map::new();
     for &name in tags {
         let value = match name {
@@ -244,6 +257,20 @@ pub fn read(path: &Path, tags: &[&str], numeric: bool) -> Option<Value> {
                     Value::from(format!("{n:.1} mm"))
                 }
             }),
+            "GPSLatitude" if numeric => gps_coordinate(&exif, Tag::GPSLatitude).map(Value::from),
+            "GPSLongitude" if numeric => gps_coordinate(&exif, Tag::GPSLongitude).map(Value::from),
+            "GPSLatitudeRef" if numeric => ascii(&exif, Tag::GPSLatitudeRef),
+            "GPSLongitudeRef" if numeric => ascii(&exif, Tag::GPSLongitudeRef),
+            "GPSAltitude" if numeric => exif.get_field(Tag::GPSAltitude, In::PRIMARY).and_then(|field| {
+                let ExifValue::Rational(values) = &field.value else {
+                    return None;
+                };
+                let value = values.first()?.to_f64();
+                value.is_finite().then(|| Value::from(value))
+            }),
+            "GPSAltitudeRef" if numeric => exif.get_field(Tag::GPSAltitudeRef, In::PRIMARY)
+                .and_then(|field| field.value.get_uint(0))
+                .map(Value::from),
             _ => None,
         };
         if let Some(value) = value {
@@ -484,6 +511,12 @@ mod tests {
                     "-EXIF:ExposureTime=4/3"
                 },
                 "-EXIF:DateTimeOriginal=2024:05:01 12:34:56",
+                "-EXIF:GPSLatitude#=48.5",
+                "-EXIF:GPSLatitudeRef#=S",
+                "-EXIF:GPSLongitude#=17.25",
+                "-EXIF:GPSLongitudeRef#=W",
+                "-EXIF:GPSAltitude#=12",
+                "-EXIF:GPSAltitudeRef#=1",
             ]
             .map(str::to_owned);
             exif.write(&path, &args).unwrap();
@@ -497,6 +530,9 @@ mod tests {
             assert_eq!(tile(&native, &fields), tile(&formatted[0], &fields));
             let indexed = read(&path, exif_index::INDEX_TAGS, true).unwrap();
             assert!(exif_index::index_complete(&indexed));
+            let gps = index(&indexed);
+            assert_eq!((gps["lat"].as_f64(), gps["lon"].as_f64(), gps["alt"].as_f64()),
+                (Some(-48.5), Some(-17.25), Some(-12.0)));
             assert_eq!(index(&indexed), index(&numeric[0]));
             let (_, error) = with_fallback(
                 &[path.clone()],
@@ -513,7 +549,7 @@ mod tests {
                 let order = ByteOrder {
                     little: header[0] == b'I',
                 };
-                assert!(compact_tiff(&mut file, header, order).unwrap().len() < 1024);
+                assert!(compact_tiff(&mut file, header, order, true).unwrap().len() < 1024);
             }
         }
     }

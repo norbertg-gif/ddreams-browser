@@ -17,6 +17,15 @@ pub fn auto_categories(
     state.0.snapshot()
 }
 
+#[tauri::command(async)]
+pub fn gps_points(
+    state: State<'_, AutoExifState>,
+    webview: tauri::Webview,
+    on_change: Option<tauri::ipc::JavaScriptChannelId>,
+) -> Result<crate::exif_index::GpsPoints, String> {
+    state.0.gps_points(on_change.map(|id| id.channel_on(webview)))
+}
+
 fn classify_page(page: &mut db::AssetPage) {
     let mut cache = std::collections::HashMap::new();
     for asset in &mut page.items {

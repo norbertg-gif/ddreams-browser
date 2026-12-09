@@ -614,6 +614,21 @@ body.resizing-y * {
 .tile-badges-left > .rating-badge {
   position: static;
 }
+.gps-badge {
+  position: absolute;
+  left: 5px;
+  bottom: 5px;
+  display: grid;
+  place-items: center;
+  padding: 2px;
+  border-radius: 3px;
+  background: #121212b0;
+  color: #b7bec7;
+  z-index: 1;
+}
+.label-badge ~ .gps-badge {
+  bottom: 23px;
+}
 /* Catalogue backup controls and reminder. */
 .backup-settings {
   display: grid;

@@ -46,6 +46,7 @@ import {
 import { useFileOperations } from "./hooks/useFileOperations";
 import { useGridSelectionState, useAssetValueState, useGridSelection, useAssetValues } from "./hooks/useAssetValues";
 import { useIptc } from "./hooks/useIptc";
+import { useGpsIds } from "./hooks/useGpsIds";
 import { WindowTopBar } from "./components/WindowTopBar";
 import { WindowToolbar } from "./components/WindowToolbar";
 import { ViewerOverlay } from "./components/ViewerOverlay";
@@ -114,6 +115,7 @@ export default function App() {
   }, [dockHosts, setDockLayout]);
   const { dragging: dockDragging, controls: dockControls } = useDockDrag();
   const [overlayMode, setOverlayMode] = useState<0 | 2>(() => (readStored<number>("ddreams.overlay", 2) === 0 ? 0 : 2));
+  const gpsIds = useGpsIds();
   const [hoverMode, setHoverMode] = useState<"off" | "hover" | "shift">(() => readStored("ddreams.hover", "shift"));
   const [thumbnailInfo, setThumbnailInfo] = useState<ThumbnailInfoConfig>(() =>
     normalizeThumbnailInfo(readStored("ddreams.thumbnailInfo", DEFAULT_THUMBNAIL_INFO)),
@@ -739,6 +741,7 @@ export default function App() {
                 cutIds={cutIds}
                 filters={queryFilters}
                 overlayMode={overlayMode}
+                gpsIds={gpsIds}
                 hoverMode={hoverMode}
                 includeChildren={includeChildren}
                 formats={formats}
