@@ -7,6 +7,7 @@ import AbSelectView from "./components/AbSelectView";
 import CompareView from "./components/CompareView";
 import { MAX_AB_PHOTOS, type AbChoice } from "./abSelect";
 import MapView from "./components/MapView";
+import GeoMap, { type GeoMapCamera } from "./components/GeoMap";
 import LeftPanel from "./components/LeftPanel";
 import RightPanel from "./components/RightPanel";
 import IncomingTools from "./components/IncomingTools";
@@ -54,6 +55,10 @@ import { WindowDialogs } from "./components/WindowDialogs";
 import "./App.css";
 import "./manage.css";
 
+const GEO_MAP_KEY = "ddreams.geoMap";
+const GEO_MAP_HEIGHT = 280;
+type GeoMapSettings = { open: boolean; height: number; camera?: GeoMapCamera };
+
 function slovakItems(count: number) {
   return `${count.toLocaleString("sk-SK")} ${count === 1 ? "položka" : count >= 2 && count <= 4 ? "položky" : "položiek"}`;
 }
@@ -90,6 +95,10 @@ export default function App() {
     return saved === "map" ? "map" : "grid";
   });
   useEffect(() => writeStored("ddreams.centerMode", centerMode), [centerMode]);
+  const [geoMap, setGeoMap] = useState(() =>
+    readStored<GeoMapSettings>(GEO_MAP_KEY, { open: false, height: GEO_MAP_HEIGHT }),
+  );
+  useEffect(() => writeStored(GEO_MAP_KEY, geoMap), [geoMap]);
   const [dockLayout, setDockLayout] = useDockLayout();
   const dockHosts = useDockHosts();
   const [dockPresence, setDockPresence] = useDockPresence();
@@ -115,7 +124,7 @@ export default function App() {
   }, [dockHosts, setDockLayout]);
   const { dragging: dockDragging, controls: dockControls } = useDockDrag();
   const [overlayMode, setOverlayMode] = useState<0 | 2>(() => (readStored<number>("ddreams.overlay", 2) === 0 ? 0 : 2));
-  const gpsIds = useGpsIds();
+  const { ids: gpsIds, points: gpsPoints } = useGpsIds();
   const [hoverMode, setHoverMode] = useState<"off" | "hover" | "shift">(() => readStored("ddreams.hover", "shift"));
   const [thumbnailInfo, setThumbnailInfo] = useState<ThumbnailInfoConfig>(() =>
     normalizeThumbnailInfo(readStored("ddreams.thumbnailInfo", DEFAULT_THUMBNAIL_INFO)),
@@ -554,6 +563,12 @@ export default function App() {
             setZoom={setZoom}
             centerMode={centerMode}
             setCenterMode={setCenterMode}
+            geoMapOpen={centerMode === "grid" && geoMap.open}
+            onToggleGeoMap={() => {
+              const open = centerMode !== "grid" || !geoMap.open;
+              if (open) setCenterMode("grid");
+              setGeoMap((current) => ({ ...current, open }));
+            }}
             overlayMode={overlayMode}
             setOverlayMode={setOverlayMode}
             hoverMode={hoverMode}
@@ -722,6 +737,18 @@ export default function App() {
             />
           ) : (
             <>
+              {geoMap.open && (
+                <GeoMap
+                  points={gpsPoints}
+                  primaryId={primaryId}
+                  height={geoMap.height}
+                  defaultHeight={GEO_MAP_HEIGHT}
+                  camera={geoMap.camera}
+                  onHeightChange={(height) => setGeoMap((current) => ({ ...current, height }))}
+                  onCameraChange={(camera) => setGeoMap((current) => ({ ...current, camera }))}
+                  onNavigate={(ids) => navigate({ kind: "people", ids, title: `Mapa: ${ids.length} fotiek` })}
+                />
+              )}
               <AssetGrid
                 ref={grid}
                 view={view}

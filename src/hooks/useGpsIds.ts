@@ -2,9 +2,10 @@ import { useEffect, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { GpsPoints } from "../bindings/GpsPoints";
 
-export function useGpsIds(): Set<number> {
-  const [ids, setIds] = useState(() => new Set<number>());
+const EMPTY_POINTS: GpsPoints = { ids: [], lat: [], lon: [] };
 
+export function useGpsIds() {
+  const [gps, setGps] = useState(() => ({ ids: new Set<number>(), points: EMPTY_POINTS }));
   useEffect(() => {
     let active = true;
     const load = () => {
@@ -13,11 +14,16 @@ export function useGpsIds(): Set<number> {
         if (active) timer = window.setTimeout(load, 20_000);
       });
       void invoke<GpsPoints>("gps_points", { onChange })
-        .then(({ ids: next }) => {
+        .then((points) => {
           if (!active) return;
-          setIds((current) =>
-            current.size === next.length && next.every((id) => current.has(id)) ? current : new Set(next),
-          );
+          setGps((current) => {
+            const sameIds = current.ids.size === points.ids.length && points.ids.every((id) => current.ids.has(id));
+            const previous = current.points;
+            if (sameIds && points.ids.every((id, i) =>
+              id === previous.ids[i] && points.lat[i] === previous.lat[i] && points.lon[i] === previous.lon[i],
+            )) return current;
+            return { ids: sameIds ? current.ids : new Set(points.ids), points };
+          });
         })
         .catch(() => {});
     };
@@ -28,5 +34,5 @@ export function useGpsIds(): Set<number> {
     };
   }, []);
 
-  return ids;
+  return gps;
 }

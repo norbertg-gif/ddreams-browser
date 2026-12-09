@@ -18,6 +18,8 @@ type WindowToolbarProps = {
   setZoom: Dispatch<SetStateAction<number>>;
   centerMode: "map" | "grid";
   setCenterMode: Dispatch<SetStateAction<"map" | "grid">>;
+  geoMapOpen: boolean;
+  onToggleGeoMap: () => void;
   overlayMode: 0 | 2;
   setOverlayMode: Dispatch<SetStateAction<0 | 2>>;
   hoverMode: "off" | "shift" | "hover";
@@ -49,6 +51,8 @@ export function WindowToolbar({
   setZoom,
   centerMode,
   setCenterMode,
+  geoMapOpen,
+  onToggleGeoMap,
   overlayMode,
   setOverlayMode,
   hoverMode,
@@ -319,6 +323,19 @@ export function WindowToolbar({
               Mapa
             </button>
           </div>
+          <button
+            type="button"
+            className={`nav-btn geo-map-toggle${geoMapOpen ? " active" : ""}`}
+            aria-pressed={geoMapOpen}
+            aria-label="Mapa (GPS poloha fotiek)"
+            title="Mapa (GPS poloha fotiek)"
+            onClick={onToggleGeoMap}
+          >
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+              <path d="M12.5 6c0 3-4.5 8-4.5 8S3.5 9 3.5 6a4.5 4.5 0 1 1 9 0Z" />
+              <circle cx="8" cy="6" r="1.4" />
+            </svg>
+          </button>
           <div className="zoom-control">
             <span>−</span>
             <input
