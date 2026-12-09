@@ -205,7 +205,9 @@ type ListingRefreshOptions = {
 };
 
 export function useListingRefresh({ view, setRefreshTick, grid }: ListingRefreshOptions) {
-  const [epoch, setEpoch] = useState(1);
+  // The backend keeps the highest thumbnail epoch it has seen and rejects older requests. A reload (F5) restarts
+  // the page but not the backend, so counting from 1 again left every thumbnail rejected; start above any old value.
+  const [epoch, setEpoch] = useState(() => Date.now());
   const [recentChanges, setRecentChanges] = useState<RecentChange[]>([]);
   const [treeRefreshTick, setTreeRefreshTick] = useState(0);
   const [treeRefreshPaths, setTreeRefreshPaths] = useState<string[]>([]);
