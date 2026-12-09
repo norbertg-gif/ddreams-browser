@@ -17,14 +17,19 @@ type Props = {
   onHeightChange: (height: number) => void;
   onCameraChange: (camera: GeoMapCamera) => void;
   onNavigate: (ids: number[]) => void;
+  /** Photos currently shown in the grid because a pin was clicked; undefined when the grid shows something else. */
+  selectionIds?: number[];
+  onClearSelection: () => void;
+  /** Esc leaves the map pick only when nothing else (viewer, dialog) owns the key. */
+  escapeEnabled: boolean;
 };
 
 const MAX_ZOOM = 19;
 const MERCATOR_LIMIT = 85.0511287798;
 
-function pin(count: number, selected = false, offset = 0) {
+function pin(count: number, selected = false, offset = 0, active = false) {
   return L.divIcon({
-    className: selected ? "geo-map-pin geo-map-pin-primary" : "geo-map-pin",
+    className: selected ? "geo-map-pin geo-map-pin-primary" : active ? "geo-map-pin geo-map-pin-active" : "geo-map-pin",
     html: count > 1 ? `<span>${count}</span>` : "",
     iconSize: [26, 30],
     iconAnchor: [13 - offset, 30],
@@ -37,7 +42,25 @@ function nearestWorld(lon: number, centerLon: number) {
 
 export default function GeoMap({
   points, primaryId, camera, height, defaultHeight, onHeightChange, onCameraChange, onNavigate,
+  selectionIds, onClearSelection, escapeEnabled,
 }: Props) {
+  const selection = useMemo(() => (selectionIds ? new Set(selectionIds) : null), [selectionIds]);
+  const clearSelection = useEffectEvent(() => {
+    if (selection) onClearSelection();
+  });
+  useEffect(() => {
+    if (!selection || !escapeEnabled) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest("input, textarea, select, [contenteditable='true'], [role='dialog']")) return;
+      if (document.querySelector("[role='dialog'], .modal, .dialog-backdrop")) return;
+      event.preventDefault();
+      onClearSelection();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selection, escapeEnabled, onClearSelection]);
   const host = useRef<HTMLDivElement>(null);
   const panel = useRef<HTMLElement>(null);
   const mapRef = useRef<L.Map | null>(null);
@@ -96,12 +119,16 @@ export default function GeoMap({
       const clustered = "cluster" in group;
       if (!clustered && group.id === primaryId) continue;
       const count = clustered ? group.point_count : 1;
+      // The clicked pin stays highlighted while its photos are in the grid (cheap check: same size, first photo in it).
+      const active = !!selection && count === selection.size && selection.has(
+        clustered ? index.getLeaves(group.cluster_id, 1)[0]?.properties.id ?? -1 : group.id,
+      );
       const position: L.LatLngTuple = [lat, nearestWorld(lon, center.lng)];
       if (!selectedOffset && selectedPixel && map.latLngToLayerPoint(position).distanceTo(selectedPixel) < 24) {
         selectedOffset = map.layerPointToContainerPoint(selectedPixel).x < map.getSize().x / 2 ? 30 : -30;
       }
       L.marker(position, {
-        icon: pin(count),
+        icon: pin(count, false, 0, active),
         title: count > 1 ? `Fotky: ${count}` : "Fotka",
       }).on("click", () => navigate(clustered
         ? index.getLeaves(group.cluster_id, Infinity).map((leaf) => leaf.properties.id)
@@ -148,6 +175,8 @@ export default function GeoMap({
       schedule.current?.();
     });
     map.on("zoomend", () => schedule.current?.());
+    // Markers do not bubble their clicks, so this fires only for the empty map.
+    map.on("click", () => clearSelection());
 
     const resize = new ResizeObserver(() => {
       setMaxHeight(Math.floor(column.clientHeight * 0.7));
@@ -174,7 +203,7 @@ export default function GeoMap({
       map.fitBounds(bounds, { padding: [24, 24], maxZoom: 15, animate: false });
     }
     schedule.current?.();
-  }, [index, bounds, primaryId, primaryLat, primaryLon]);
+  }, [index, bounds, primaryId, primaryLat, primaryLon, selection]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -192,6 +221,16 @@ export default function GeoMap({
         <div ref={host} className="geo-map-canvas" />
         {!points.ids.length && (
           <div className="geo-map-empty">Žiadna fotka s GPS polohou (index sa môže ešte dopĺňať)</div>
+        )}
+        {selection && (
+          <button
+            type="button"
+            className="geo-map-clear"
+            title="Späť tam, kde si klikol na špendlík (Esc alebo klik na prázdne miesto mapy)"
+            onClick={onClearSelection}
+          >
+            × Zrušiť výber z mapy
+          </button>
         )}
       </section>
       <Splitter

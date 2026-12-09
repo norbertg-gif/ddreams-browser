@@ -87,9 +87,11 @@ fn compact_tiff(
     mut header: [u8; 8],
     order: ByteOrder,
     gps: bool,
+    gps_only: bool,
 ) -> Option<Vec<u8>> {
     let offset = order.u32(header[4..].try_into().ok()?);
-    let mut primary = selected_entries(file, offset, order, IFD0_TAGS)?;
+    let tags = if gps_only { &[GPS_IFD] } else { IFD0_TAGS };
+    let mut primary = selected_entries(file, offset, order, tags)?;
     if !gps {
         primary.retain(|entry| order.u16([entry[0], entry[1]]) != GPS_IFD);
     }
@@ -142,7 +144,7 @@ fn compact_tiff(
     Some(block)
 }
 
-fn read_exif(path: &Path, gps: bool) -> Option<Exif> {
+fn read_exif(path: &Path, gps: bool, gps_only: bool) -> Option<Exif> {
     let mut file = BufReader::new(File::open(path).ok()?);
     let mut header = [0; 8];
     file.read_exact(&mut header).ok()?;
@@ -153,7 +155,7 @@ fn read_exif(path: &Path, gps: bool) -> Option<Exif> {
                 little: header[0] == b'I',
             };
             reader
-                .read_raw(compact_tiff(&mut file, header, order, gps)?)
+                .read_raw(compact_tiff(&mut file, header, order, gps, gps_only)?)
                 .ok()
         }
         _ => {
@@ -221,7 +223,17 @@ fn exposure(value: f64) -> String {
 }
 
 pub fn read(path: &Path, tags: &[&str], numeric: bool) -> Option<Value> {
-    let exif = read_exif(path, numeric && tags.iter().any(|tag| tag.starts_with("GPS")))?;
+    read_tags(path, tags, numeric, false)
+}
+
+/// A parsed EXIF block without GPS is a successful read.
+pub(crate) fn read_gps(path: &Path, tags: &[&str]) -> Option<Value> {
+    read_tags(path, tags, true, true)
+}
+
+fn read_tags(path: &Path, tags: &[&str], numeric: bool, gps_only: bool) -> Option<Value> {
+    let gps = gps_only || (numeric && tags.iter().any(|tag| tag.starts_with("GPS")));
+    let exif = read_exif(path, gps, gps_only)?;
     let mut result = Map::new();
     for &name in tags {
         let value = match name {
@@ -289,7 +301,7 @@ pub fn read(path: &Path, tags: &[&str], numeric: bool) -> Option<Value> {
             );
         }
     }
-    if result.is_empty() {
+    if result.is_empty() && !gps_only {
         return None;
     }
     result.insert(
@@ -310,10 +322,18 @@ pub fn with_fallback(
     complete: impl Fn(&Value) -> bool,
     fallback: impl FnOnce(&[PathBuf]) -> Result<Vec<Value>, String>,
 ) -> (Vec<Option<Value>>, Option<String>) {
+    read_with_fallback(paths, |path| read(path, tags, numeric).filter(&complete), fallback)
+}
+
+pub(crate) fn read_with_fallback(
+    paths: &[PathBuf],
+    read_native: impl Fn(&Path) -> Option<Value>,
+    fallback: impl FnOnce(&[PathBuf]) -> Result<Vec<Value>, String>,
+) -> (Vec<Option<Value>>, Option<String>) {
     let mut records = Vec::with_capacity(paths.len());
     let mut pending = Vec::new();
     for (i, path) in paths.iter().enumerate() {
-        let native = read(path, tags, numeric).filter(&complete);
+        let native = read_native(path);
         if native.is_none() && !path.to_string_lossy().contains(['\r', '\n']) {
             pending.push((i, path.clone()));
         }
@@ -485,6 +505,33 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn gps_only_distinguishes_empty_gps_from_missing_exif() {
+        let tool = tool_path();
+        if !tool.is_file() {
+            eprintln!("Bundled ExifTool missing, skipping generated EXIF fixtures");
+            return;
+        }
+        let exif = ExifTool::new(tool);
+        let dir = TempDir::new();
+        let paths = ["no-gps.jpg", "no-exif.jpg"].map(|name| dir.0.join(name));
+        for path in &paths {
+            image::RgbImage::new(4, 4).save(path).unwrap();
+        }
+        exif.write(&paths[0], &["-EXIF:Make=Test".into()]).unwrap();
+        let tags = &exif_index::GPS_TAGS;
+        assert!(read(&paths[0], tags, true).is_none());
+        assert!(read_gps(&paths[1], tags).is_none());
+        let (rows, error) = read_with_fallback(&paths, |path| read_gps(path, tags), |pending| {
+            assert_eq!(pending, &paths[1..]);
+            Ok(Vec::new())
+        });
+        let parsed = rows[0].as_ref().unwrap();
+        assert!(tags.iter().all(|tag| parsed.get(*tag).is_none()));
+        assert!(rows[1].is_none() && error.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn generated_jpeg_and_tiff_match_exiftool_for_all_three_paths() {
         let tool = tool_path();
         if !tool.is_file() {
@@ -523,7 +570,7 @@ mod tests {
             let formatted = exif
                 .metadata_batch(std::slice::from_ref(&path), &tags)
                 .unwrap();
-            let numeric = exif_index::read_exiftool(&tool, std::slice::from_ref(&path)).unwrap();
+            let numeric = exif_index::read_exiftool(&tool, std::slice::from_ref(&path), exif_index::INDEX_TAGS).unwrap();
             let native = read(&path, &tags, false).unwrap();
             assert_eq!(capture(&native)["dateTaken"], "2024-05-01T12:34:56");
             assert_eq!(capture(&native), capture(&formatted[0]));
@@ -533,6 +580,10 @@ mod tests {
             let gps = index(&indexed);
             assert_eq!((gps["lat"].as_f64(), gps["lon"].as_f64(), gps["alt"].as_f64()),
                 (Some(-48.5), Some(-17.25), Some(-12.0)));
+            let gps_only = read_gps(&path, &exif_index::GPS_TAGS).unwrap();
+            for tag in exif_index::GPS_TAGS {
+                assert_eq!(gps_only[tag], indexed[tag]);
+            }
             assert_eq!(index(&indexed), index(&numeric[0]));
             let (_, error) = with_fallback(
                 &[path.clone()],
@@ -549,7 +600,7 @@ mod tests {
                 let order = ByteOrder {
                     little: header[0] == b'I',
                 };
-                assert!(compact_tiff(&mut file, header, order, true).unwrap().len() < 1024);
+                assert!(compact_tiff(&mut file, header, order, true, false).unwrap().len() < 1024);
             }
         }
     }
@@ -631,7 +682,7 @@ mod tests {
             let mut baseline = HashMap::new();
             for chunk in paths.chunks(if numeric { 200 } else { 64 }) {
                 let rows = if numeric {
-                    exif_index::read_exiftool(&tool, chunk)
+                    exif_index::read_exiftool(&tool, chunk, exif_index::INDEX_TAGS)
                 } else {
                     exif.metadata_batch(chunk, tags)
                         .map_err(|error| error.to_string())

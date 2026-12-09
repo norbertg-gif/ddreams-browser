@@ -196,6 +196,14 @@ export default function App() {
     viewerState,
   });
   const { view, viewResolved, navigate, openMapNeighborhood } = navigation;
+  // Leaves the photos picked on the GPS map and returns to where the first pin was clicked.
+  const leaveGeoSelection = useCallback(() => {
+    const { history, historyIndex, travel } = navigation;
+    if (!history[historyIndex]?.geoMap) return;
+    let index = historyIndex - 1;
+    while (index >= 0 && history[index].geoMap) index--;
+    if (index >= 0) travel(index);
+  }, [navigation]);
   useEffect(() => {
     void invoke<FormatTable>("get_formats")
       .then(setFormats)
@@ -746,7 +754,10 @@ export default function App() {
                   camera={geoMap.camera}
                   onHeightChange={(height) => setGeoMap((current) => ({ ...current, height }))}
                   onCameraChange={(camera) => setGeoMap((current) => ({ ...current, camera }))}
-                  onNavigate={(ids) => navigate({ kind: "people", ids, title: `Mapa: ${ids.length} fotiek` })}
+                  onNavigate={(ids) => navigate({ kind: "people", ids, title: `Mapa: ${ids.length} fotiek`, geoMap: true })}
+                  selectionIds={view.geoMap ? view.ids : undefined}
+                  onClearSelection={leaveGeoSelection}
+                  escapeEnabled={!viewer}
                 />
               )}
               <AssetGrid

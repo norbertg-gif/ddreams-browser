@@ -34,6 +34,8 @@ export type View = {
   dateSource?: "taken" | "database" | "modified";
   dateNoDate?: boolean;
   suggestion?: { kind: "category" | "keyword"; labelId: number; path: string };
+  /** Photos picked by clicking a pin on the GPS map; Esc or a click on the empty map leaves this view. */
+  geoMap?: boolean;
 };
 export type AssetFilter = Pick<import("./bindings/AssetFilter").AssetFilter, "kind"> &
   Partial<import("./bindings/AssetFilter").AssetFilter> &

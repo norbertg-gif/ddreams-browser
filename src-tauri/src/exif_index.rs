@@ -1,4 +1,4 @@
-use crate::{db::Db, formats::FormatTable};
+use crate::{db::Db, formats::FormatTable, native_exif};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::Value;
@@ -9,10 +9,9 @@ use std::{
     process::{Command, Stdio},
     sync::{Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-#[derive(Clone)]
 struct Asset {
     id: i64,
     path: String,
@@ -351,21 +350,24 @@ impl ExifIndex {
                 self.notify_gps_changed();
             }
         }
-        let mut todo = Vec::new();
+        let mut full = Vec::new();
+        let mut upgrades = Vec::new();
         let mut done = 0;
         let mut stale = Vec::new();
         for a in assets.iter() {
             let previous = old.get(&a.id);
             let unchanged = same(a, previous.map(|(metadata, _)| metadata.clone()));
-            if unchanged && previous.is_some_and(|(_, v)| v.unwrap_or_default() >= ROW_VERSION) {
-                done += 1
+            if unchanged {
+                if previous.is_some_and(|(_, v)| v.unwrap_or_default() >= ROW_VERSION) {
+                    done += 1;
+                } else {
+                    upgrades.push(a);
+                }
             } else {
-                if previous.is_some() && !unchanged {
-                    stale.push(a.id)
+                if previous.is_some() {
+                    stale.push(a.id);
                 }
-                if Path::new(&a.path).is_file() {
-                    todo.push(a.clone())
-                }
+                full.push(a);
             }
         }
         if !stale.is_empty() {
@@ -377,60 +379,70 @@ impl ExifIndex {
             tx.commit().map_err(|e| e.to_string())?;
             self.notify_gps_changed();
         }
+        let mut batches = full.chunks(200).map(|batch| (batch, false))
+            .chain(upgrades.chunks(200).map(|batch| (batch, true)))
+            .peekable();
         *self.progress.lock().unwrap() = Progress {
             done,
             total: assets.len(),
-            running: !todo.is_empty(),
+            running: batches.peek().is_some(),
             error: None,
         };
-        for batch in todo.chunks(200) {
-            let (values, error) = read_batch(&self.tool, batch);
+        while let Some((batch, gps_only)) = batches.next() {
+            let start = Instant::now();
+            // Include filesystem checks in the throttle instead of probing the whole disk up front.
+            let files = batch.iter().copied().filter(|a| Path::new(&a.path).is_file()).collect::<Vec<_>>();
+            let (values, error) = read_batch(&self.tool, &files, gps_only);
             let tx = conn.transaction().map_err(|e| e.to_string())?;
             let mut count = 0;
-            // Every file of the batch gets a row, even without EXIF, so it is not re-read on every pass.
-            for a in batch {
-                let v = match values.get(&crate::native_exif::path_key(&a.path)) {
+            // Mark files without EXIF as current too, so they are not read on every pass.
+            for a in files {
+                let v = match values.get(&native_exif::path_key(&a.path)) {
                     Some(value) => value,
                     None if error.is_some() => continue,
                     None => &Value::Null,
                 };
-                let row = index_values(v);
-                let gps = i64::from(row.lat.is_some());
-                tx.execute("INSERT OR REPLACE INTO exif_index(asset_id,path,size,modified,camera,lens,iso,aperture,exposure,focal,ext,bucket,lat,lon,alt,gps,v) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    params![a.id,a.path,a.size,a.modified,row.camera,row.lens,row.iso,row.aperture,row.exposure,row.focal,a.ext.to_lowercase(),a.size.filter(|x|*x>=0.0).map(bucket),row.lat,row.lon,row.alt,gps,ROW_VERSION]).map_err(|e|e.to_string())?;
-                count += 1;
+                count += if gps_only {
+                    let (lat, lon, alt) = gps_columns(v);
+                    let gps = i64::from(lat.is_some());
+                    tx.execute("UPDATE exif_index SET lat=?,lon=?,alt=?,gps=?,v=? WHERE asset_id=?",
+                        params![lat,lon,alt,gps,ROW_VERSION,a.id])
+                } else {
+                    let row = index_values(v);
+                    let gps = i64::from(row.lat.is_some());
+                    tx.execute("INSERT OR REPLACE INTO exif_index(asset_id,path,size,modified,camera,lens,iso,aperture,exposure,focal,ext,bucket,lat,lon,alt,gps,v) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        params![a.id,a.path,a.size,a.modified,row.camera,row.lens,row.iso,row.aperture,row.exposure,row.focal,a.ext.to_lowercase(),a.size.filter(|x|*x>=0.0).map(bucket),row.lat,row.lon,row.alt,gps,ROW_VERSION])
+                }.map_err(|e| e.to_string())?;
             }
             tx.commit().map_err(|e| e.to_string())?;
-            self.progress.lock().unwrap().done += count;
+            {
+                let mut p = self.progress.lock().unwrap();
+                p.done += count;
+                p.running = error.is_none() && batches.peek().is_some();
+                p.error = error.clone();
+            }
             if count > 0 {
                 self.notify_gps_changed();
             }
+            thread::sleep(start.elapsed().saturating_mul(2).max(Duration::from_millis(250)));
             if let Some(error) = error {
                 return Err(error);
             }
-            thread::sleep(Duration::from_millis(250));
         }
-        self.progress.lock().unwrap().running = false;
         Ok(())
     }
 }
-pub(crate) const INDEX_TAGS: &[&str] = &[
-    "Make",
-    "Model",
-    "LensModel",
-    "LensID",
-    "Lens",
-    "ISO",
-    "FNumber",
-    "Aperture",
-    "ExposureTime",
-    "FocalLength",
+pub(crate) const GPS_TAGS: [&str; 6] = [
     "GPSLatitude",
     "GPSLatitudeRef",
     "GPSLongitude",
     "GPSLongitudeRef",
     "GPSAltitude",
     "GPSAltitudeRef",
+];
+pub(crate) const INDEX_TAGS: &[&str] = &[
+    "Make", "Model", "LensModel", "LensID", "Lens", "ISO", "FNumber", "Aperture", "ExposureTime", "FocalLength",
+    GPS_TAGS[0], GPS_TAGS[1], GPS_TAGS[2], GPS_TAGS[3], GPS_TAGS[4], GPS_TAGS[5],
 ];
 
 #[derive(Serialize)]
@@ -449,7 +461,7 @@ pub(crate) struct IndexValues {
 pub(crate) fn index_values(v: &Value) -> IndexValues {
     let make = string(v, "Make");
     let model = string(v, "Model");
-    let (lat, lon, alt) = normalize_gps(v).map_or((None, None, None), |(lat, lon, alt)| (Some(lat), Some(lon), alt));
+    let (lat, lon, alt) = gps_columns(v);
     IndexValues {
         camera: camera(make.as_deref(), model.as_deref()),
         lens: [string(v, "LensModel"), string(v, "LensID"), string(v, "Lens")]
@@ -466,6 +478,10 @@ pub(crate) fn index_values(v: &Value) -> IndexValues {
     }
 }
 
+fn gps_columns(v: &Value) -> (Option<f64>, Option<f64>, Option<f64>) {
+    normalize_gps(v).map_or((None, None, None), |(lat, lon, alt)| (Some(lat), Some(lon), alt))
+}
+
 pub(crate) fn index_complete(v: &Value) -> bool {
     string(v, "LensModel").is_some_and(|lens| !placeholder(&lens))
         && ["Make", "Model", "ISO", "FNumber", "ExposureTime", "FocalLength"]
@@ -473,28 +489,34 @@ pub(crate) fn index_complete(v: &Value) -> bool {
             .all(|tag| v.get(*tag).is_some())
 }
 
-fn read_batch(tool: &Path, assets: &[Asset]) -> (HashMap<String, Value>, Option<String>) {
+fn read_batch(tool: &Path, assets: &[&Asset], gps_only: bool) -> (HashMap<String, Value>, Option<String>) {
     let paths = assets
         .iter()
         .map(|asset| PathBuf::from(&asset.path))
         .collect::<Vec<_>>();
-    let (rows, error) = crate::native_exif::with_fallback(&paths, INDEX_TAGS, true, index_complete, |paths| {
-        read_exiftool(tool, paths)
-    });
+    let (rows, error) = if gps_only {
+        native_exif::read_with_fallback(&paths, |path| native_exif::read_gps(path, &GPS_TAGS), |paths| {
+            read_exiftool(tool, paths, &GPS_TAGS)
+        })
+    } else {
+        native_exif::with_fallback(&paths, INDEX_TAGS, true, index_complete, |paths| {
+            read_exiftool(tool, paths, INDEX_TAGS)
+        })
+    };
     (
         assets
             .iter()
             .zip(rows)
-            .filter_map(|(asset, row)| Some((crate::native_exif::path_key(&asset.path), row?)))
+            .filter_map(|(asset, row)| Some((native_exif::path_key(&asset.path), row?)))
             .collect(),
         error,
     )
 }
 
-pub(crate) fn read_exiftool(tool: &Path, paths: &[PathBuf]) -> Result<Vec<Value>, String> {
+pub(crate) fn read_exiftool(tool: &Path, paths: &[PathBuf], tags: &[&str]) -> Result<Vec<Value>, String> {
     let mut cmd = Command::new(tool);
     cmd.args(["-charset", "filename=UTF8", "-j", "-n", "-fast2"])
-        .args(INDEX_TAGS.iter().map(|tag| format!("-{tag}")))
+        .args(tags.iter().map(|tag| format!("-{tag}")))
         .args(["-@", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
