@@ -4,10 +4,12 @@ use super::{
 };
 use crate::ai::AiState;
 use crate::db::{self, AssetFilter, Db};
-use crate::journal::ListedAsset;
-use crate::listing::ListingService;
+use crate::journal::{CatalogWriter, FileMetadataRefresh, ListedAsset};
+use crate::listing::{LIST_TIMEOUT, ListingService, system_time_iso};
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::time::Instant;
 use tauri::{Emitter, Manager, State};
 
 #[tauri::command(async)]
@@ -26,13 +28,79 @@ pub fn gps_points(
     state.0.gps_points(on_change.map(|id| id.channel_on(webview)))
 }
 
+fn source_folder(path: &str) -> &str {
+    Path::new(path).parent().and_then(Path::to_str).unwrap_or(path)
+}
+
 fn classify_page(page: &mut db::AssetPage) {
-    let mut cache = std::collections::HashMap::new();
+    let mut cache = HashMap::new();
     for asset in &mut page.items {
         if let Some(path) = asset.path.as_deref() {
-            let folder = Path::new(path).parent().and_then(Path::to_str).unwrap_or(path);
-            (asset.offline, asset.missing) = classify_source(folder, &mut cache)
+            (asset.offline, asset.missing) = classify_source(source_folder(path), &mut cache)
         }
+    }
+}
+
+fn refresh_catalog_page(page: &mut db::AssetPage, writer: &CatalogWriter) {
+    let paths = page.items.iter().enumerate()
+        .filter_map(|(index, asset)| Some((index, asset.path.clone()?, asset.is_directory)))
+        .collect::<Vec<_>>();
+    if paths.is_empty() {
+        return;
+    }
+
+    let deadline = Instant::now() + LIST_TIMEOUT;
+    let (tx, rx) = mpsc::channel();
+    let worker = std::thread::Builder::new().spawn(move || {
+        let mut volumes = HashMap::new();
+        let mut folders = HashMap::new();
+        for (index, path, is_directory) in &paths {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let folder = source_folder(path);
+            let (offline, missing) = *folders.entry(folder)
+                .or_insert_with(|| classify_source(folder, &mut volumes));
+            let metadata = if !is_directory && !(cfg!(windows) && (offline || missing))
+                && Instant::now() < deadline
+            {
+                std::fs::metadata(path).ok().filter(|meta| meta.is_file())
+                    .map(|meta| (meta.len() as f64, meta.modified().ok()))
+            } else {
+                None
+            };
+            if tx.send((*index, (offline, missing), metadata)).is_err() {
+                break;
+            }
+        }
+    });
+    if worker.is_err() {
+        return;
+    }
+
+    let writable = writer.is_writable();
+    let mut refreshes = Vec::new();
+    // Keep probes that completed before the deadline, even when a later path stalls.
+    while let Ok((index, source_status, metadata)) =
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        let asset = &mut page.items[index];
+        (asset.offline, asset.missing) = source_status;
+        if let Some((size, observed_modified)) = metadata {
+            let modified = observed_modified.map(system_time_iso);
+            if writable {
+                refreshes.extend(FileMetadataRefresh::from_asset(
+                    asset, size, observed_modified, modified.as_deref(),
+                ));
+            }
+            asset.size = Some(size);
+            if modified.is_some() {
+                asset.file_modified = modified;
+            }
+        }
+    }
+    if let Err(error) = writer.refresh_file_metadata(&refreshes) {
+        eprintln!("Could not refresh catalog page file metadata: {error}");
     }
 }
 
@@ -76,7 +144,11 @@ pub async fn get_assets(
         } else {
             db::assets_page(&db, &filter, &formats).map_err(|e| e.to_string())?
         };
-        classify_page(&mut page);
+        if filter.kind == "folder" {
+            classify_page(&mut page);
+        } else {
+            refresh_catalog_page(&mut page, &writer);
+        }
         Ok(page)
     })
     .await
@@ -356,4 +428,89 @@ pub(super) fn rank_similarity_ids(ids: &mut [i64], ranked: &[i64]) {
         .map(|(i, id)| (*id, i))
         .collect::<std::collections::HashMap<_, _>>();
     ids.sort_by_key(|id| positions.get(id).copied().unwrap_or(usize::MAX));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use std::{fs, path::PathBuf, sync::Mutex, time::{Duration, SystemTime, UNIX_EPOCH}};
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn catalog_page_refreshes_present_files_and_leaves_missing_and_off_page_rows_untouched() {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = TempDir(std::env::temp_dir().join(format!("ddreams-catalog-page-{}-{unique}", std::process::id())));
+        fs::create_dir(&dir.0).unwrap();
+        let disk_time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let disk_modified = system_time_iso(disk_time);
+        let old_modified = "2020-06-01T10:00:00";
+        let conn = Connection::open_in_memory().unwrap();
+        let expected_local: String = conn.query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%S',?1,'localtime')", [&disk_modified], |row| row.get(0),
+        ).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE assets(id INTEGER PRIMARY KEY,folder_id INTEGER,name TEXT,ext TEXT,ext_lower TEXT,
+                 is_listed INTEGER,size REAL,width INTEGER,height INTEGER,bpp INTEGER,caption TEXT,notes TEXT,
+                 author TEXT,rating INTEGER,tagged INTEGER,label TEXT,file_modified TEXT,exif_date TEXT,
+                 acdsee_date TEXT,md_dirty INTEGER,is_orphan INTEGER,path TEXT);
+             CREATE TABLE asset_categories(asset_id INTEGER,category_id INTEGER);
+             CREATE TABLE asset_keywords(asset_id INTEGER,keyword_id INTEGER);",
+        ).unwrap();
+        for (id, name) in [(1, "a.jpg"), (2, "b.jpg"), (3, "c.jpg")] {
+            let path = dir.0.join(name);
+            if id != 2 {
+                fs::write(&path, b"photo").unwrap();
+                fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(disk_time).unwrap();
+            }
+            conn.execute(
+                "INSERT INTO assets(id,name,ext,ext_lower,is_listed,size,file_modified,path)
+                 VALUES(?1,?2,'jpg','jpg',1,80,?3,?4)",
+                (id, name, old_modified, path.to_str().unwrap()),
+            ).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO assets(id,name,ext,ext_lower,is_listed,size,file_modified)
+             VALUES(4,'00.jpg','jpg','jpg',1,80,?1)",
+            [old_modified],
+        ).unwrap();
+        let baseline = conn.total_changes();
+        let db = Arc::new(Mutex::new(conn));
+        let writer = CatalogWriter::new(db.clone(), true);
+        let formats = crate::formats::FormatTable::load_selected(None);
+        let filter: AssetFilter = serde_json::from_value(serde_json::json!({
+            "kind":"special", "value":"all_photos", "sort":"name", "descending":false, "offset":0, "limit":3
+        })).unwrap();
+        let mut page = db::assets_page(&db, &filter, &formats).unwrap();
+        assert_eq!((page.total, page.items.len()), (4, 3));
+        let missing_status = (page.items[2].offline, page.items[2].missing);
+        refresh_catalog_page(&mut page, &writer);
+        let pathless = &page.items[0];
+        assert_eq!((pathless.id, pathless.size, pathless.file_modified.as_deref()), (4, Some(80.0), Some(old_modified)));
+        let actual = &page.items[1];
+        assert_eq!((actual.id, actual.size, actual.file_modified.as_deref()), (1, Some(5.0), Some(disk_modified.as_str())));
+        let missing = &page.items[2];
+        assert_eq!((missing.id, missing.size, missing.file_modified.as_deref()), (2, Some(80.0), Some(old_modified)));
+        assert_eq!((missing.offline, missing.missing), missing_status);
+        let conn = db.lock().unwrap();
+        assert_eq!(conn.total_changes(), baseline + 1);
+        for (id, size, modified) in [
+            (1, 5.0, expected_local.as_str()),
+            (2, 80.0, old_modified),
+            (3, 80.0, old_modified),
+            (4, 80.0, old_modified),
+        ] {
+            let stored: (f64, String) = conn.query_row(
+                "SELECT size,file_modified FROM assets WHERE id=?1", [id], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            assert_eq!(stored, (size, modified.to_owned()));
+        }
+    }
 }

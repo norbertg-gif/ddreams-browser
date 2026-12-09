@@ -1,7 +1,8 @@
 use crate::{db::{self, Asset, AssetFilter, AssetPage, Db}, formats::FormatTable};
+use crate::journal::{CatalogWriter, FileMetadataRefresh};
 use std::{collections::{BTreeMap, HashMap, HashSet, hash_map::DefaultHasher}, hash::{Hash, Hasher}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicI64, AtomicU64, Ordering}, mpsc}, time::{Duration, Instant}};
 
-const LIST_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const LIST_TIMEOUT: Duration = Duration::from_secs(2);
 const OFFLINE_RETRY: Duration = Duration::from_secs(8);
 const MAX_LISTINGS: usize = 32;
 const MAX_LISTING_ROWS: usize = 125_000;
@@ -39,6 +40,7 @@ impl TemporaryEntries {
 
 pub struct ListingService {
     db: Db,
+    writer: Arc<CatalogWriter>,
     formats: std::sync::Arc<FormatTable>,
     exif: std::sync::OnceLock<Arc<crate::exiftool::ExifTool>>,
     temporary: std::sync::Mutex<TemporaryEntries>,
@@ -80,8 +82,14 @@ struct PreparedListing {
 }
 
 impl ListingService {
+    #[cfg(test)]
     pub fn new(db: Db, formats: std::sync::Arc<FormatTable>) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self { db, formats, exif: Default::default(), temporary: std::sync::Mutex::new(TemporaryEntries::default()), listings: std::sync::Mutex::new(HashMap::new()), checking: std::sync::Mutex::new(HashSet::new()), prepared: std::sync::Mutex::new(None), next_id: AtomicI64::new(-10_000_000), revision: AtomicU64::new(0) })
+        let writer = Arc::new(CatalogWriter::new(db.clone(), false));
+        Self::with_writer(db, formats, writer)
+    }
+
+    pub(crate) fn with_writer(db: Db, formats: Arc<FormatTable>, writer: Arc<CatalogWriter>) -> Arc<Self> {
+        Arc::new(Self { db, writer, formats, exif: Default::default(), temporary: std::sync::Mutex::new(TemporaryEntries::default()), listings: std::sync::Mutex::new(HashMap::new()), checking: std::sync::Mutex::new(HashSet::new()), prepared: std::sync::Mutex::new(None), next_id: AtomicI64::new(-10_000_000), revision: AtomicU64::new(0) })
     }
 
     pub(crate) fn set_exif_tool(&self, exif: Arc<crate::exiftool::ExifTool>) {
@@ -227,11 +235,24 @@ impl ListingService {
         let folder_paths = disk.iter().filter(|(_, _, meta)| meta.is_dir()).map(|(path, _, _)| path.to_string_lossy().to_string()).collect::<Vec<_>>();
         let matched_folders = db::folders_by_paths(&self.db, &folder_paths).unwrap_or_else(|_| folder_paths.iter().filter_map(|path| db::folder_by_path(&self.db, path).ok().flatten().map(|folder| (path.clone(), folder))).collect());
         let mut rows = Vec::with_capacity(disk.len());
+        let mut metadata_refreshes = Vec::new();
+        let writable = self.writer.is_writable();
         for (full, name, meta) in disk {
             let is_dir = meta.is_dir();
             let ext = if is_dir { String::new() } else { full.extension().unwrap_or_default().to_string_lossy().trim_start_matches('.').to_ascii_lowercase() };
             let matched_folder = if is_dir { matched_folders.get(full.to_string_lossy().as_ref()).map(|f| f.id) } else { None };
-            let mut asset = known.remove(&name.to_lowercase()).unwrap_or_else(|| Asset {
+            let catalog_asset = known.remove(&name.to_lowercase());
+            let size = if is_dir { 0.0 } else { meta.len() as f64 };
+            let observed_modified = meta.modified().ok();
+            let modified = observed_modified.map(system_time_iso);
+            if writable && meta.is_file() {
+                if let Some(asset) = &catalog_asset {
+                    metadata_refreshes.extend(FileMetadataRefresh::from_asset(
+                        asset, size, observed_modified, modified.as_deref(),
+                    ));
+                }
+            }
+            let mut asset = catalog_asset.unwrap_or_else(|| Asset {
                 id: self.id(), folder_id: if is_dir { matched_folder } else { parent_folder_id }, name: name.clone(), ext: ext.clone(), size: None,
                 width: None, height: None, bpp: None, caption: None, notes: None, author: None, rating: None, tagged: None,
                 label: None, file_modified: None, exif_date: None, acdsee_date: None, md_dirty: None, is_orphan: None,
@@ -239,8 +260,8 @@ impl ListingService {
             });
             asset.name = name;
             asset.ext = ext;
-            asset.size = if is_dir { Some(0.0) } else { Some(meta.len() as f64) };
-            asset.file_modified = meta.modified().ok().map(system_time_iso);
+            asset.size = Some(size);
+            asset.file_modified = modified;
             asset.path = Some(full.to_string_lossy().to_string());
             asset.is_directory = is_dir;
             asset.offline = false;
@@ -256,7 +277,11 @@ impl ListingService {
         }
         rows.sort_by(|a,b| a.is_directory.cmp(&b.is_directory).reverse().then_with(||a.name.to_lowercase().cmp(&b.name.to_lowercase())).then(a.id.cmp(&b.id)));
         let rows = Arc::new(rows);
-        self.remember_listing(key, rows.clone(), Some(signature));
+        match self.writer.refresh_file_metadata(&metadata_refreshes) {
+            Ok(()) => self.remember_listing(key, rows.clone(), Some(signature)),
+            // Return the disk rows even on failure and let the next listing retry persistence.
+            Err(error) => eprintln!("Could not refresh catalog file metadata for {path}: {error}"),
+        }
         (rows, false)
     }
 
@@ -425,6 +450,102 @@ mod listing_cache_tests {
     }
 
     #[test]
+    fn listing_refreshes_catalog_file_metadata_and_cached_calendar() {
+        use crate::calendar::{CalendarService, DateSource};
+
+        let dir = TempDir::new();
+        let path = dir.0.to_str().unwrap();
+        let catalog = dir.0.join(".catalog.sqlite");
+        let conn = Connection::open(&catalog).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE folders(id INTEGER PRIMARY KEY,parent_id INTEGER,root_id INTEGER,name TEXT,path TEXT);
+             CREATE TABLE assets(id INTEGER PRIMARY KEY,folder_id INTEGER,name TEXT,ext TEXT,ext_lower TEXT,
+                 is_listed INTEGER,size REAL,width INTEGER,height INTEGER,bpp INTEGER,caption TEXT,notes TEXT,
+                 author TEXT,rating INTEGER,tagged INTEGER,label TEXT,file_modified TEXT,exif_date TEXT,
+                 acdsee_date TEXT,md_dirty INTEGER,is_orphan INTEGER,path TEXT);
+             CREATE TABLE asset_categories(asset_id INTEGER,category_id INTEGER);
+             CREATE TABLE asset_keywords(asset_id INTEGER,keyword_id INTEGER);
+             CREATE TABLE modified_writes(asset_id INTEGER);
+             CREATE TRIGGER count_modified_writes AFTER UPDATE OF file_modified ON assets
+                 BEGIN INSERT INTO modified_writes VALUES(new.id); END;",
+        ).unwrap();
+        conn.execute("INSERT INTO folders VALUES(1,NULL,1,'Photos',?1)", [path]).unwrap();
+        let disk_time = std::time::UNIX_EPOCH + Duration::from_secs(1_688_377_200);
+        let disk_modified = system_time_iso(disk_time);
+        let local_modified: String = conn.query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%S',?1,'localtime')", [&disk_modified], |row| row.get(0),
+        ).unwrap();
+        for (id, name, size, modified) in [
+            (1, "stale.jpg", 80.0, "2020-06-01T10:00:00"),
+            (2, "truncated.jpg", 80.0, local_modified.as_str()),
+            (3, "unchanged.jpg", 4.0, disk_modified.as_str()),
+        ] {
+            let file = dir.0.join(name);
+            std::fs::write(&file, b"test").unwrap();
+            let disk_file = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+            if name == "truncated.jpg" {
+                disk_file.set_len(size as u64).unwrap();
+            }
+            disk_file.set_modified(disk_time).unwrap();
+            conn.execute(
+                "INSERT INTO assets(id,folder_id,name,ext,ext_lower,is_listed,size,rating,label,file_modified,path)
+                 VALUES(?1,1,?2,'jpg','jpg',1,?3,4,'Red',?4,?5)",
+                (id, name, size, modified, file.to_str().unwrap()),
+            ).unwrap();
+        }
+        let db = Arc::new(Mutex::new(conn));
+        let reader = Arc::new(Mutex::new(crate::db::open_read_only(&catalog).unwrap()));
+        let formats = FormatTable::load_selected(None);
+        let calendar = CalendarService::new(reader.clone(), formats.clone());
+        let filter: AssetFilter = serde_json::from_value(serde_json::json!({
+            "kind":"date", "dateSource":"modified", "dateFrom":"2020-01-01", "dateTo":"2023-12-31",
+            "sort":"name", "descending":false, "offset":0, "limit":10
+        })).unwrap();
+        let cache_before = calendar.aggregate(DateSource::Modified).unwrap();
+        assert_eq!(db::assets_page(&reader, &filter, &formats).unwrap().total_size, 164.0);
+        let baseline = db.lock().unwrap().total_changes();
+        let truncated = std::fs::OpenOptions::new().write(true)
+            .open(dir.0.join("truncated.jpg")).unwrap();
+        truncated.set_len(4).unwrap();
+        truncated.set_modified(disk_time).unwrap();
+        drop(truncated);
+
+        let read_only_listing = ListingService::new(db.clone(), formats.clone());
+        assert_eq!(read_only_listing.list(path, &[1]).0[0].size, Some(4.0));
+        assert_eq!(db.lock().unwrap().total_changes(), baseline);
+
+        let writer = Arc::new(CatalogWriter::new(db.clone(), true));
+        let listing = ListingService::with_writer(db.clone(), formats.clone(), writer);
+        let other_writer = Connection::open(&catalog).unwrap();
+        other_writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (rows, offline) = listing.list(path, &[1]);
+        assert!(!offline);
+        assert_eq!(rows.iter().find(|row| row.id == 2).unwrap().size, Some(4.0));
+        assert_eq!(db.lock().unwrap().total_changes(), baseline);
+        other_writer.execute_batch("ROLLBACK").unwrap();
+
+        assert!(!listing.list(path, &[1]).1);
+        assert_eq!(db.lock().unwrap().total_changes(), baseline + 3);
+        let modified_writes = db.lock().unwrap().query_row(
+            "SELECT group_concat(asset_id) FROM modified_writes", [], |row| row.get::<_, String>(0),
+        ).unwrap();
+        assert_eq!(modified_writes, "1");
+        let page = db::assets_page(&reader, &filter, &formats).unwrap();
+        assert_eq!((page.total, page.total_size), (3, 12.0));
+        for asset in page.items {
+            assert_eq!(asset.size, Some(4.0));
+            let expected = if asset.id == 3 { &disk_modified } else { &local_modified };
+            assert_eq!(asset.file_modified.as_deref(), Some(expected.as_str()));
+            assert_eq!((asset.rating, asset.label.as_deref()), (Some(4), Some("Red")));
+        }
+        assert!(!Arc::ptr_eq(&cache_before, &calendar.aggregate(DateSource::Modified).unwrap()));
+
+        listing.invalidate_path(path).unwrap();
+        assert!(!listing.list(path, &[1]).1);
+        assert_eq!(db.lock().unwrap().total_changes(), baseline + 3);
+    }
+
+    #[test]
     fn directory_signature_tracks_visible_entry_changes() {
         let dir = TempDir::new();
         let formats = FormatTable::load_selected(None);
@@ -529,7 +650,13 @@ fn hidden_or_ignored(name: &str, metadata: &std::fs::Metadata, formats: &FormatT
     let _=metadata; false
 }
 pub(crate) fn system_time_iso(time: std::time::SystemTime) -> String {
-    let secs=time.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let secs = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(age) => age.as_secs() as i64,
+        Err(error) => {
+            let age = error.duration();
+            -(age.as_secs() as i64) - i64::from(age.subsec_nanos() != 0)
+        }
+    };
     let days=secs.div_euclid(86_400); let day_secs=secs.rem_euclid(86_400);
     let z=days+719_468; let era=(if z>=0 {z} else {z-146_096})/146_097; let doe=z-era*146_097;
     let yoe=(doe-doe/1_460+doe/36_524-doe/146_096)/365; let mut year=yoe+era*400;

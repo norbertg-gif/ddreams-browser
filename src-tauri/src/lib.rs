@@ -51,7 +51,8 @@ pub fn run() {
     let formats = formats::FormatTable::load_selected(paths.formats.as_deref());
     let metadata_view = metadata_view::MetadataView::load_selected(paths.metadata_view.as_deref());
     let display_metadata = display_metadata::DisplayMetadataCache::new(paths.cache.clone());
-    let listing = listing::ListingService::new(db.clone(), formats.clone());
+    let writer = Arc::new(journal::CatalogWriter::new(db.clone(), !paths.readonly));
+    let listing = listing::ListingService::with_writer(db.clone(), formats.clone(), writer.clone());
     listing.set_exif_tool(exif.clone());
     let calendar = calendar::CalendarService::new(background_db.clone(), formats.clone());
     // RAW plugin lives next to the AI module (modules/raw or <repo>/raw) and uses the same Python runtime.
@@ -59,7 +60,6 @@ pub fn run() {
         .filter(|(python, script)| python.is_file() && script.is_file())
         .map(|(python, script)| thumbs::RawPluginConfig { python, script });
     let thumbs = thumbs::ThumbService::new(background_db.clone(), listing.clone(), exif.clone(), formats.clone(), paths.cache.clone(), raw_plugin);
-    let writer = Arc::new(journal::CatalogWriter::new(db.clone(), !paths.readonly));
     let _ = writer.folder_rules();
     let ai_service = ai::AiService::new(paths.clone(), db.clone(), formats.clone(), writer.clone(), exif.clone());
     let journal_ai=ai_service.clone();

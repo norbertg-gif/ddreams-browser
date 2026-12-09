@@ -1,8 +1,9 @@
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Statement, Transaction, TransactionBehavior};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::folders::{ensure_folder, load_folder_paths, load_folder_roots, normalize_fs_path};
 use super::history::record_change;
@@ -18,6 +19,304 @@ pub struct ListedAsset {
     pub file_modified: Option<String>,
     pub path: String,
     pub folder_path: String,
+}
+
+pub(crate) struct FileMetadataRefresh {
+    id: i64,
+    folder_id: Option<i64>,
+    path: Option<String>,
+    previous_size: Option<f64>,
+    previous_modified: Option<String>,
+    size: f64,
+    observed_modified: Option<SystemTime>,
+}
+
+impl FileMetadataRefresh {
+    pub(crate) fn from_asset(
+        asset: &crate::db::Asset,
+        size: f64,
+        observed_modified: Option<SystemTime>,
+        disk_iso: Option<&str>,
+    ) -> Option<Self> {
+        // An exact canonical match already represents the same second.
+        let observed_modified = observed_modified.filter(|_| disk_iso != asset.file_modified.as_deref());
+        if asset.size == Some(size) && observed_modified.is_none() {
+            return None;
+        }
+        Some(Self {
+            id: asset.id,
+            folder_id: asset.folder_id,
+            path: asset.path.clone(),
+            previous_size: asset.size,
+            previous_modified: asset.file_modified.clone(),
+            size,
+            observed_modified,
+        })
+    }
+}
+
+// SQLite parses the calendar fields and any explicit offset. On Windows the
+// local offset comes from Win32, independently of the C runtime's TZ setting.
+const PARSE_MODIFIED_SQL: &str =
+    "SELECT CASE WHEN date(substr(?1,1,10), '+0 days') = substr(?1,1,10)
+                 THEN unixepoch(?1, 'subsec') END";
+const MODIFIED_TOLERANCE_SECONDS: f64 = 2.0;
+
+#[cfg(windows)]
+fn local_offset_seconds(_conn: &Connection, utc_seconds: i64) -> Option<i64> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FileTimeToSystemTime(file_time: *const FILETIME, system_time: *mut SYSTEMTIME) -> i32;
+        fn SystemTimeToTzSpecificLocalTimeEx(
+            time_zone: *const std::ffi::c_void,
+            utc: *const SYSTEMTIME,
+            local: *mut SYSTEMTIME,
+        ) -> i32;
+        fn SystemTimeToFileTime(system_time: *const SYSTEMTIME, file_time: *mut FILETIME) -> i32;
+    }
+
+    const FILETIME_UNIX_EPOCH: i64 = 11_644_473_600;
+    const TICKS_PER_SECOND: u64 = 10_000_000;
+    let seconds = u64::try_from(utc_seconds.checked_add(FILETIME_UNIX_EPOCH)?).ok()?;
+    let ticks = seconds.checked_mul(TICKS_PER_SECOND)?;
+    let file_time = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    let mut local_file_time = FILETIME::default();
+    // All pointers refer to correctly initialized Win32 structures. A null
+    // timezone selects Windows' active zone and the rules for the given date.
+    unsafe {
+        if FileTimeToSystemTime(&file_time, &mut utc) == 0
+            || SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &utc, &mut local) == 0
+            || SystemTimeToFileTime(&local, &mut local_file_time) == 0
+        {
+            return None;
+        }
+    }
+    let local_ticks = u64::from(local_file_time.dwHighDateTime) << 32
+        | u64::from(local_file_time.dwLowDateTime);
+    Some((local_ticks / TICKS_PER_SECOND) as i64 - seconds as i64)
+}
+
+#[cfg(not(windows))]
+fn local_offset_seconds(conn: &Connection, utc_seconds: i64) -> Option<i64> {
+    conn.query_row(
+        "SELECT unixepoch(?1, 'unixepoch', 'localtime') - ?1",
+        [utc_seconds],
+        |row| row.get::<_, Option<i64>>(0),
+    ).ok().flatten()
+}
+
+fn local_candidate(conn: &Connection, wall_seconds: f64, offset: i64) -> Option<f64> {
+    let candidate = wall_seconds - offset as f64;
+    (local_offset_seconds(conn, candidate.floor() as i64) == Some(offset)).then_some(candidate)
+}
+
+fn modified_update(
+    conn: &Connection,
+    compare: &mut Statement<'_>,
+    stored: Option<&str>,
+    observed: SystemTime,
+) -> rusqlite::Result<Option<String>> {
+    let disk_iso = crate::listing::system_time_iso(observed);
+    let Some(stored) = stored.map(str::trim).filter(|value| {
+        matches!(value.as_bytes().get(10), Some(b'T' | b' '))
+    }) else {
+        return Ok(Some(disk_iso));
+    };
+    let disk_seconds = observed.duration_since(UNIX_EPOCH)
+        .map_or_else(|error| -error.duration().as_secs_f64(), |age| age.as_secs_f64());
+    let format = if stored.as_bytes()[10] == b' ' { "%Y-%m-%d %H:%M:%S" } else { "%Y-%m-%dT%H:%M:%S" };
+    let suffix = stored.get(11..).and_then(|time| {
+        time.find(['+', '-']).map(|index| &time[index..])
+    });
+    let mut normalized = None;
+    let zone = if let Some(offset) = suffix {
+        // SQLite accepts ±HH:MM; keep the original spelling when writing.
+        normalized = match offset.as_bytes() {
+            [_, hour1, hour2] if hour1.is_ascii_digit() && hour2.is_ascii_digit() => {
+                Some(format!("{offset}:00"))
+            }
+            [_, h1, h2, m1, m2] if [h1, h2, m1, m2].into_iter().all(u8::is_ascii_digit) => {
+                Some(format!("{}:{}", &offset[..3], &offset[3..]))
+            }
+            _ => None,
+        };
+        Some(normalized.as_deref().unwrap_or(offset))
+    } else {
+        stored.ends_with('Z').then_some("Z")
+    };
+    let parse_value = normalized.as_ref().zip(suffix)
+        .map(|(zone, suffix)| format!("{}{zone}", &stored[..stored.len() - suffix.len()]));
+    let Some(stored_seconds) = compare.query_row(
+        [parse_value.as_deref().unwrap_or(stored)], |row| row.get::<_, Option<f64>>(0),
+    )? else {
+        return Ok(Some(disk_iso));
+    };
+    if let Some(zone) = zone {
+        if (stored_seconds - disk_seconds).abs() <= MODIFIED_TOLERANCE_SECONDS {
+            return Ok(None);
+        }
+        return match suffix {
+            Some(suffix) => conn.query_row(
+                "SELECT strftime(?1, ?2, ?3) || ?4",
+                (format, disk_iso, zone, suffix), |row| row.get(0),
+            ),
+            None => Ok(Some(disk_iso)),
+        };
+    }
+
+    let disk_whole = disk_seconds.floor() as i64;
+    let Some(offset) = local_offset_seconds(conn, disk_whole) else {
+        return Ok(None);
+    };
+    let matches_offset = |offset| {
+        let candidate = stored_seconds - offset as f64;
+        (candidate - disk_seconds).abs() <= MODIFIED_TOLERANCE_SECONDS
+            && (candidate.floor() as i64 == disk_whole || local_candidate(conn, stored_seconds, offset).is_some())
+    };
+    // Check both offsets if the tolerance window straddles a DST transition.
+    if matches_offset(offset)
+        || [-MODIFIED_TOLERANCE_SECONDS, MODIFIED_TOLERANCE_SECONDS].into_iter()
+            .filter_map(|delta| local_offset_seconds(conn, (disk_seconds + delta).floor() as i64))
+            .filter(|&edge_offset| edge_offset != offset)
+            .any(matches_offset)
+    {
+        return Ok(None);
+    }
+
+    // A wall time skipped during a clock change has no corresponding instant.
+    let stored_whole = stored_seconds.floor() as i64;
+    if ![stored_whole - 86_400, stored_whole + 86_400].into_iter()
+        .filter_map(|nearby| local_offset_seconds(conn, nearby))
+        .any(|offset| local_candidate(conn, stored_seconds, offset).is_some())
+    {
+        return Ok(Some(disk_iso));
+    }
+    let shift = Duration::from_secs(offset.unsigned_abs());
+    let local_time = if offset < 0 { observed.checked_sub(shift) } else { observed.checked_add(shift) };
+    Ok(local_time.map(|local_time| {
+        let mut local_iso = crate::listing::system_time_iso(local_time);
+        local_iso.pop(); // The shifted clock reading is stored without a zone.
+        if stored.as_bytes()[10] == b' ' {
+            local_iso = local_iso.replacen('T', " ", 1);
+        }
+        local_iso
+    }))
+}
+
+#[cfg(test)]
+mod file_metadata_tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn july_bratislava_mixed_batch_keeps_matching_local_mtime() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        const CHILD: &str = "DDREAMS_MTIME_TZ_REGRESSION_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            if local_offset_seconds(&conn, 1_784_567_291) != Some(7_200) {
+                // The supplied fixture assumes the Windows host observes CEST.
+                return;
+            }
+            let test = concat!(module_path!(), "::july_bratislava_mixed_batch_keeps_matching_local_mtime")
+                .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::")).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test])
+                .env(CHILD, "1")
+                .env("TZ", "CET-1")
+                .output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        assert_eq!(local_offset_seconds(&conn, 1_784_567_291), Some(7_200));
+        conn.execute_batch(
+            "CREATE TABLE assets(id INTEGER PRIMARY KEY, is_listed INTEGER, folder_id INTEGER,
+                 path TEXT, size REAL, file_modified TEXT);
+             CREATE TABLE modified_writes(asset_id INTEGER);
+             CREATE TRIGGER count_modified_writes AFTER UPDATE OF file_modified ON assets
+                 BEGIN INSERT INTO modified_writes VALUES(new.id); END;",
+        ).unwrap();
+        let cases = [
+            (103_663, "2026-07-20T19:01:02+0200", 1_784_566_862, 24.0, 25.0),
+            (103_664, "2026-07-20T19:08:11", 1_784_567_291, 100_717_804.0, 100_717_804.0),
+            (103_665, "2026-07-20T17:08:00Z", 1_784_567_292, 41.0, 41.0),
+            (103_666, "2026-07-20T19:01:02", 1_784_566_862, 19.0, 19.0),
+            (103_667, "2026-07-20T19:08:00", 1_784_567_293, 51.0, 51.0),
+        ];
+        let refreshes = cases.map(|(id, stored, seconds, previous_size, size)| {
+            let path = if id == 103_664 {
+                "IMG_20260720_190811.dng".into()
+            } else {
+                format!("synthetic-{id}.dng")
+            };
+            conn.execute(
+                "INSERT INTO assets VALUES(?1,1,1,?2,?3,?4)",
+                (id, &path, previous_size, stored),
+            ).unwrap();
+            FileMetadataRefresh {
+                id,
+                folder_id: Some(1),
+                path: Some(path),
+                previous_size: Some(previous_size),
+                previous_modified: Some(stored.into()),
+                size,
+                observed_modified: Some(UNIX_EPOCH + Duration::from_secs(seconds)),
+            }
+        });
+        let db = Arc::new(Mutex::new(conn));
+        CatalogWriter::new(db.clone(), true).refresh_file_metadata(&refreshes).unwrap();
+        let conn = db.lock().unwrap();
+        for (id, stored, _, _, size) in cases {
+            let expected = match id {
+                103_665 => "2026-07-20T17:08:12Z",
+                103_667 => "2026-07-20T19:08:13",
+                _ => stored,
+            };
+            let actual: (f64, String) = conn.query_row(
+                "SELECT size,file_modified FROM assets WHERE id=?1", [id], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            assert_eq!(actual, (size, expected.into()), "asset {id}");
+        }
+        let writes: String = conn.query_row(
+            "SELECT group_concat(asset_id) FROM (SELECT asset_id FROM modified_writes ORDER BY asset_id)",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(writes, "103665,103667");
+    }
+
+    #[test]
+    fn modified_comparison_handles_offsets_rounding_and_invalid_values() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut compare = conn.prepare(PARSE_MODIFIED_SQL).unwrap();
+        let observed = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for equivalent in [
+            "2023-11-14T22:13:20Z",
+            "2023-11-15T00:13:20+02:00",
+            "2023-11-15T00:13:20+0200",
+            "2023-11-14T17:13:18-05:00",
+        ] {
+            assert_eq!(modified_update(&conn, &mut compare, Some(equivalent), observed).unwrap(), None);
+        }
+        for (stored, expected) in [
+            ("2023-11-14T22:13:17.999Z", "2023-11-14T22:13:20Z"),
+            ("2023-11-15T00:13:17+02:00", "2023-11-15T00:13:20+02:00"),
+            ("2023-11-15T00:13:17+0200", "2023-11-15T00:13:20+0200"),
+            ("2023-02-30T12:00:00", "2023-11-14T22:13:20Z"),
+            ("", "2023-11-14T22:13:20Z"),
+        ] {
+            assert_eq!(
+                modified_update(&conn, &mut compare, Some(stored), observed).unwrap().as_deref(),
+                Some(expected),
+            );
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -367,6 +666,64 @@ impl CatalogWriter {
 
     pub(crate) fn is_writable(&self) -> bool {
         self.writable
+    }
+
+    pub(crate) fn refresh_file_metadata(&self, refreshes: &[FileMetadataRefresh]) -> Result<(), String> {
+        if refreshes.is_empty() || !self.is_writable() {
+            return Ok(());
+        }
+        let mut conn = self.db.try_lock().map_err(|error| error.to_string())?;
+        let changes = (|| -> rusqlite::Result<Vec<_>> {
+            let mut compare = conn.prepare_cached(PARSE_MODIFIED_SQL)?;
+            let mut changes = Vec::new();
+            for file in refreshes {
+                let modified = match file.observed_modified {
+                    Some(observed) => modified_update(&conn, &mut compare, file.previous_modified.as_deref(), observed)?,
+                    None => None,
+                };
+                if file.previous_size != Some(file.size) || modified.is_some() {
+                    changes.push((file, modified));
+                }
+            }
+            Ok(changes)
+        })().map_err(|error| error.to_string())?;
+        if changes.is_empty() {
+            return Ok(());
+        }
+        // Avoid holding up a listing for the catalog's normal SQLite busy timeout.
+        let timeout: u32 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .map_err(|error| error.to_string())?;
+        conn.busy_timeout(std::time::Duration::ZERO).map_err(|error| error.to_string())?;
+        let result = (|| -> rusqlite::Result<()> {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            {
+                // Skip rows that moved or changed since the listing loaded its catalog snapshot.
+                let predicate = "WHERE id=?2 AND is_listed=1 AND folder_id IS ?3 AND path IS ?4
+                                       AND size IS ?5 AND file_modified IS ?6";
+                let mut update_size = tx.prepare(&format!("UPDATE assets SET size=?1 {predicate}"))?;
+                let mut update_both = tx.prepare(&format!(
+                    "UPDATE assets SET size=?1, file_modified=?7 {predicate}"
+                ))?;
+                for (file, modified) in changes {
+                    let path = file.path.as_deref();
+                    let old_modified = file.previous_modified.as_deref();
+                    if let Some(modified) = modified {
+                        update_both.execute((
+                            file.size, file.id, file.folder_id, path, file.previous_size, old_modified, modified,
+                        ))?;
+                    } else {
+                        update_size.execute((
+                            file.size, file.id, file.folder_id, path, file.previous_size, old_modified,
+                        ))?;
+                    }
+                }
+            }
+            // Catalog caches detect this commit through total_changes and main.data_version.
+            tx.commit()
+        })();
+        conn.busy_timeout(std::time::Duration::from_millis(u64::from(timeout)))
+            .map_err(|error| error.to_string())?;
+        result.map_err(|error| error.to_string())
     }
 
     pub(crate) fn catalog_listed_assets_with_dates(
