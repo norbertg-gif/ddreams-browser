@@ -53,3 +53,14 @@
 .criteria-scope-path {
   overflow-wrap: anywhere;
 }
+
+/* Normal (not dimmed) text: dimmed controls looked disabled. */
+.criteria-search,
+.criteria-search :is(input, select, button, option):not(:disabled) {
+  color: var(--text);
+}
+
+.criteria-search :is(input, select)::placeholder {
+  color: var(--text);
+  opacity: 0.55;
+}
