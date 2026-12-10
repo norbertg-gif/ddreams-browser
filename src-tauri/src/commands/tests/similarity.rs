@@ -48,12 +48,12 @@ fn similarity_cache_reuses_order_and_invalidates_when_rows_change() {
         ids.reverse();
         Ok(ids)
     };
-    let first = similarity_page(&db, &listing, &formats, &filter, &status, rank).unwrap();
+    let first = similarity_page(&db, &listing, &formats, &filter, None, &status, rank).unwrap();
     assert_eq!(first.items[0].id, count);
     let mut next = filter.clone();
     next.offset = 120;
     let after_start = std::time::Instant::now();
-    let second = similarity_page(&db, &listing, &formats, &next, &status, rank).unwrap();
+    let second = similarity_page(&db, &listing, &formats, &next, None, &status, rank).unwrap();
     let after = after_start.elapsed();
     assert_eq!(second.items[0].id, count - 120);
     assert_eq!(ranks.get(), 1);
@@ -85,7 +85,7 @@ fn similarity_cache_reuses_order_and_invalidates_when_rows_change() {
         .unwrap()
         .execute("UPDATE assets SET is_listed=0 WHERE id=?", [count])
         .unwrap();
-    let refreshed = similarity_page(&db, &listing, &formats, &filter, &status, rank).unwrap();
+    let refreshed = similarity_page(&db, &listing, &formats, &filter, None, &status, rank).unwrap();
     assert_eq!(refreshed.items[0].id, count - 1);
     assert_eq!(ranks.get(), 2);
 }

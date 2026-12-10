@@ -455,6 +455,26 @@ pub fn program_exists(path: String) -> bool {
 }
 
 #[tauri::command(async)]
+pub fn pick_folder() -> Result<Option<String>, String> {
+    use std::os::windows::process::CommandExt;
+    let script = "Add-Type -AssemblyName System.Windows.Forms; \
+        $o=New-Object System.Windows.Forms.Form -Property @{TopMost=$true;ShowInTaskbar=$false;Opacity=0}; \
+        $d=New-Object System.Windows.Forms.FolderBrowserDialog; $d.ShowNewFolderButton=$false; \
+        $d.Description='Vyberte priečinok na hľadanie'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; \
+        try { if($d.ShowDialog($o) -eq 'OK'){[Console]::Write($d.SelectedPath)} } finally {$d.Dispose();$o.Dispose()}";
+    let output = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err("Dialóg na výber priečinka sa nepodarilo otvoriť.".into());
+    }
+    let path = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
+    Ok((!path.is_empty()).then_some(path))
+}
+
+#[tauri::command(async)]
 pub fn folder_exists(path: String) -> bool {
     Path::new(path.trim()).is_dir()
 }

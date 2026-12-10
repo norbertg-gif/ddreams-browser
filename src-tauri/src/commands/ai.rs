@@ -2,8 +2,10 @@ use super::faces::filter_listed_ids;
 use super::{BackgroundDbState, DatabaseState, FormatsState, ListingState};
 use crate::ai::{AiSearchResult, AiState, AiStatus};
 use crate::db::{self, AssetFilter};
+use crate::disk_search::DiskSearch;
 use serde::Serialize;
 use serde_json::Value;
+use std::sync::Arc;
 use tauri::State;
 
 #[tauri::command(async)]
@@ -271,6 +273,7 @@ pub fn ai_series(
     listing: State<'_, ListingState>,
     formats: State<'_, FormatsState>,
     ai: State<'_, AiState>,
+    search: State<'_, Arc<DiskSearch>>,
     mut filter: AssetFilter,
     preset: String,
 ) -> Result<AiSeriesResult, String> {
@@ -302,8 +305,8 @@ pub fn ai_series(
         let mut offset = 0i64;
         loop {
             filter.offset = offset;
-            let (rows, page_count, total) = if filter.kind == "folder" {
-                let page = listing.0.page(&filter)?;
+            let (rows, page_count, total) = if filter.kind == "folder" || filter.is_folder_search() {
+                let page = if filter.is_folder_search() { search.page(&filter)? } else { listing.0.page(&filter)? };
                 let page_count = page.items.len();
                 let total = page.total;
                 (

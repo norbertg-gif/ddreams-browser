@@ -74,6 +74,7 @@ mod feature_tests {
             date_source: None,
             date_no_date: false,
             criteria: None,
+            search_token: None,
             file_group: Some("images".into()),
         };
         assert!(asset_filter_matches(&rated, &f, &formats));
@@ -256,6 +257,7 @@ mod feature_tests {
             date_source: None,
             date_no_date: false,
             criteria: None,
+            search_token: None,
             file_group: None,
         }
     }
@@ -801,6 +803,7 @@ mod feature_tests {
             date_source: None,
             date_no_date: false,
             criteria: None,
+            search_token: None,
         };
         let page = assets_page(&db, &filter, &formats).unwrap();
         assert_eq!(page.items.iter().map(|asset| asset.id).collect::<Vec<_>>(), vec![4, 2]);
@@ -857,6 +860,7 @@ mod feature_tests {
             date_source: None,
             date_no_date: false,
             criteria: None,
+            search_token: None,
         };
         let first = assets_page(&db, &filter, &formats).unwrap();
         assert_eq!(first.total, 501);

@@ -412,6 +412,7 @@ pub fn get_folder_children(
                 date_source: None,
                 date_no_date: false,
                 criteria: None,
+                search_token: None,
                 file_group: None,
             };
             let page = listing.0.page(&filter)?;

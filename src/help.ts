@@ -8,9 +8,9 @@ export type HelpTopic = { id: string; title: string; keywords: string[]; blocks:
 
 export const helpTopics: HelpTopic[] = [
   { id: "criteria-search", title: "Hľadanie podľa kritérií", keywords: ["filter", "EXIF", "kritériá", "GPS"], blocks: [
-    { type: "steps", items: ["Na záložke Hľadanie pridajte kritériá. Pri každom vyberte pole, operátor a podľa potreby hodnotu.", "Zvoľte, či majú platiť všetky kritériá alebo aspoň jedno. Hľadať môžete v celom katalógu alebo v aktuálnom priečinku s podpriečinkami.", "Kliknite na Hľadať alebo stlačte Enter v poli hodnoty. Výsledky môžete ďalej zúžiť cez Filtre a textové pole v hornej lište."] },
-    { type: "paragraph", text: "Uložiť ako… uloží kritériá v katalógu. Existujúci názov prepíše uložené hľadanie. Načítať obnoví jeho kritériá v paneli." },
-    { type: "note", text: "EXIF kritériá pracujú s EXIF indexom. Pri voľbe Je prázdne sa započítajú aj súbory bez záznamu v indexe. Expozičný čas možno zadať ako 1/250 alebo 2 sekundy." },
+    { type: "steps", items: ["Na záložke Hľadanie pridajte kritériá a zvoľte, či majú platiť všetky alebo aspoň jedno.", "Zvoľte Celý katalóg alebo Vybrané priečinky. Pridajte aktuálny priečinok alebo použite + Vybrať…. Prehľadajú sa aj podpriečinky, vylúčené priečinky a súbory bez záznamu v katalógu.", "Kliknite na Hľadať alebo stlačte Enter v poli hodnoty. Pri prehľadávaní disku tlačidlo Zastaviť zobrazí doteraz nájdené súbory. Výsledky môžete ďalej zúžiť cez Filtre a textové pole v hornej lište."] },
+    { type: "paragraph", text: "Uložiť ako… uloží kritériá aj zoznam priečinkov do katalógu. Existujúci názov prepíše uložené hľadanie. Načítať obnoví jeho nastavenia v paneli." },
+    { type: "note", text: "Pre súbory v katalógu sa používa EXIF index. Súborom mimo katalógu sa potrebné údaje čítajú z disku. Expozičný čas možno zadať ako 1/250 alebo 2 sekundy." },
     { type: "shortcuts", rows: [["Esc", "Zrušiť hľadanie a vrátiť sa do predchádzajúceho pohľadu"]] }
   ] },
   { id: "quarantine", title: "Import a karanténa", keywords: ["Panasonic", "import", "vymazanie", "kôš"], blocks: [

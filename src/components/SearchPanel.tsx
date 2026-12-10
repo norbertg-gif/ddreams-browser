@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { useEffect, useId, useRef, useState } from "react";
 import type { CatalogNode } from "../bindings/CatalogNode";
 import type { SavedSearch } from "../bindings/SavedSearch";
@@ -55,12 +56,46 @@ const operators = {
   tree: [["has", "Má"], ["hasNot", "Nemá"]],
 } as const;
 const noValue = (op: string) => op === "empty" || op === "yes" || op === "no";
-const emptyDraft: Omit<SearchCriteria, "rules"> = { mode: "all", scope: "catalog" };
+const emptyDraft: Omit<SearchCriteria, "rules"> = { mode: "all", scope: "catalog", folders: [] };
 const noExif: SearchExifValues = { indexed: 0, cameras: [], lenses: [] };
 const orientations = [
   ["landscape", "Na šírku"], ["portrait", "Na výšku"], ["square", "Štvorec"],
 ];
 const skNumber = new Intl.NumberFormat("sk-SK");
+const folderKey = (path: string) => path.replace(/[\\/]+$/g, "").replace(/\//g, "\\").toLowerCase();
+
+type FolderProgress = {
+  token: string;
+  phase: "walk" | "exif" | "done" | "cancelled" | "error";
+  done: number;
+  total: number;
+  found: number;
+  message?: string;
+};
+
+async function runFolderSearch(criteria: SearchCriteria, onProgress: (progress: FolderProgress) => void) {
+  let token: string | undefined;
+  const early = new Map<string, FolderProgress>();
+  let finish: (progress: FolderProgress) => void = () => {};
+  const completed = new Promise<FolderProgress>(resolve => { finish = resolve; });
+  const update = (progress: FolderProgress) => {
+    onProgress(progress);
+    if (progress.phase === "done" || progress.phase === "cancelled" || progress.phase === "error") finish(progress);
+  };
+  // Subscribe before starting so an empty directory can finish before the token arrives.
+  const unlisten = await listen<FolderProgress>("folder-search-progress", ({ payload }) => {
+    if (!token) early.set(payload.token, payload);
+    else if (payload.token === token) update(payload);
+  });
+  try {
+    token = await invoke<string>("start_folder_search", { criteria });
+    update(early.get(token) ?? { token, phase: "walk", done: 0, total: 0, found: 0 });
+    early.clear();
+    return await completed;
+  } finally {
+    unlisten();
+  }
+}
 
 type TreeKind = "category" | "keyword";
 type DraftRule = SearchRule & { key: number };
@@ -71,7 +106,7 @@ type Props = {
   readonly: boolean;
   labels: ValueCount[];
   refreshToken: number;
-  onSearch: (criteria: SearchCriteria, savedName?: string) => void;
+  onSearch: (criteria: SearchCriteria, savedName?: string, searchToken?: string) => void;
 };
 
 function ChoiceSelect({ items, value, onChange }: { items: Choice[]; value: string; onChange: (value: string) => void }) {
@@ -96,8 +131,9 @@ function TreePicker({ nodes, value, onChange }: { nodes: CatalogNode[]; value: s
   </div>;
 }
 
-function RuleValue({ rule, field, choices, nodes, onChange }: {
+function RuleValue({ rule, field, choices, nodes, allowCustom, onChange }: {
   rule: SearchRule; field: Field; choices?: ValueCount[]; nodes: CatalogNode[]; onChange: (patch: Partial<SearchRule>) => void;
+  allowCustom: boolean;
 }) {
   const listId = useId();
   const value = rule.value ?? "";
@@ -106,7 +142,7 @@ function RuleValue({ rule, field, choices, nodes, onChange }: {
   if (field.type === "tree") return <TreePicker nodes={nodes} value={value} onChange={change}/>;
   if (field.type === "enum") return <ChoiceSelect value={value} onChange={change}
     items={orientations.map(([value, label]) => ({ value, label }))}/>;
-  if (choices && (rule.op === "eq" || rule.op === "ne")) {
+  if (choices && !allowCustom && (rule.op === "eq" || rule.op === "ne")) {
     return <ChoiceSelect value={value} onChange={change}
       items={choices.map(({ value, count }) => ({ value, label: `${value} (${skNumber.format(count)})` }))}/>;
   }
@@ -139,10 +175,17 @@ export default function SearchPanel({ active, folderPath, readonly, labels, refr
   const [trees, setTrees] = useState<Partial<Record<TreeKind, CatalogNode[]>>>({});
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [picking, setPicking] = useState(false);
+  const [searching, setSearching] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [progress, setProgress] = useState<FolderProgress>();
+  const navigate = useRef(onSearch);
+  navigate.current = onSearch;
   const selected = saved?.find(item => item.id === selectedId);
   const needsCategory = rules.some(rule => rule.field === "category");
   const needsKeyword = rules.some(rule => rule.field === "keyword");
   const form = useRef<HTMLFormElement>(null);
+  const needsFolders = draft.scope === "folders" && draft.folders.length === 0;
 
   useEffect(() => {
     if (!active || saved) return;
@@ -194,7 +237,26 @@ export default function SearchPanel({ active, folderPath, readonly, labels, refr
   };
   const changeScope = (scope: SearchCriteria["scope"]) => {
     setLoadedName(undefined);
-    setDraft(current => ({ ...current, scope, folderPath: scope === "folder" ? folderPath : undefined }));
+    setDraft(current => ({ ...current, scope }));
+  };
+  const editFolders = (update: (folders: string[]) => string[]) => {
+    setLoadedName(undefined);
+    setDraft(current => ({ ...current, folders: update(current.folders) }));
+  };
+  const addFolder = (path: string) => {
+    editFolders(folders => folders.some(folder => folderKey(folder) === folderKey(path)) ? folders : [...folders, path]);
+  };
+  const pickFolder = async () => {
+    setPicking(true);
+    setError("");
+    try {
+      const path = await invoke<string | null>("pick_folder");
+      if (path) addFolder(path);
+    } catch (error) {
+      setError(`Priečinok sa nepodarilo vybrať. ${error}`);
+    } finally {
+      setPicking(false);
+    }
   };
   const loadSaved = () => {
     if (!selected) return;
@@ -238,12 +300,43 @@ export default function SearchPanel({ active, folderPath, readonly, labels, refr
     }
   };
 
+  const submit = async () => {
+    if (searching || needsFolders) return;
+    const request = criteria();
+    setError("");
+    setProgress(undefined);
+    if (request.scope === "catalog") {
+      onSearch(request, loadedName);
+      return;
+    }
+    setSearching(true);
+    try {
+      const result = await runFolderSearch(request, setProgress);
+      if (result.phase === "error") setError(result.message ?? "Hľadanie v priečinkoch zlyhalo.");
+      else navigate.current(request, loadedName, result.token);
+    } catch (error) {
+      setError(`Hľadanie v priečinkoch zlyhalo. ${error}`);
+    } finally {
+      setSearching(false);
+      setStopping(false);
+    }
+  };
+  const stop = async () => {
+    if (!progress?.token || stopping) return;
+    setStopping(true);
+    try {
+      await invoke("cancel_folder_search", { token: progress.token });
+    } catch (error) {
+      setError(`Hľadanie sa nepodarilo zastaviť. ${error}`);
+      setStopping(false);
+    }
+  };
+
   const { indexed, cameras, lenses } = exif ?? noExif;
   const namedLabels = labels.filter(item => item.value !== "");
   return <form ref={form} className="criteria-search" onSubmit={event => {
     event.preventDefault();
-    setError("");
-    onSearch(criteria(), loadedName);
+    void submit();
   }}>
     <div className="criteria-fields">
       <select aria-label="Uložené hľadania" value={selectedId ?? ""} disabled={busy}
@@ -253,7 +346,7 @@ export default function SearchPanel({ active, folderPath, readonly, labels, refr
       </select>
       <div className="criteria-buttons">
         <button type="button" disabled={!selected || busy} onClick={loadSaved}>Načítať</button>
-        <button type="button" disabled={readonly || busy || saved === null} onClick={() => void save()}>Uložiť ako…</button>
+        <button type="button" disabled={readonly || busy || saved === null || needsFolders} onClick={() => void save()}>Uložiť ako…</button>
         <button type="button" disabled={readonly || !selected || busy} onClick={() => void remove()}>Zmazať</button>
       </div>
     </div>
@@ -266,14 +359,21 @@ export default function SearchPanel({ active, folderPath, readonly, labels, refr
       <option value="any">Aspoň jedno (ALEBO)</option>
     </select>
     <select aria-label="Rozsah hľadania" value={draft.scope}
-      onChange={event => changeScope(event.target.value === "folder" ? "folder" : "catalog")}>
+      onChange={event => changeScope(event.target.value === "folders" ? "folders" : "catalog")}>
       <option value="catalog">Celý katalóg</option>
-      <option value="folder" disabled={!folderPath}>Aktuálny priečinok s podpriečinkami</option>
+      <option value="folders">Vybrané priečinky</option>
     </select>
-    {draft.scope === "folder" && <div className="criteria-scope-path" title={draft.folderPath ?? undefined}>
-      {draft.folderPath}
-      {folderPath && folderPath !== draft.folderPath &&
-        <button type="button" onClick={() => changeScope("folder")}>Použiť aktuálny priečinok</button>}
+    {draft.scope === "folders" && <div className="criteria-fields">
+      {draft.folders.map((path, index) => <div className="criteria-folder" key={path}>
+        <span title={path}>{path}</span>
+        <button type="button" aria-label={`Odstrániť priečinok ${path}`}
+          onClick={() => editFolders(folders => folders.filter((_, position) => position !== index))}>✕</button>
+      </div>)}
+      <div className="criteria-buttons">
+        <button type="button" disabled={!folderPath || draft.folders.some(path => folderKey(path) === folderKey(folderPath))}
+          onClick={() => { if (folderPath) addFolder(folderPath); }}>+ Aktuálny priečinok</button>
+        <button type="button" disabled={picking} onClick={() => void pickFolder()}>+ Vybrať…</button>
+      </div>
     </div>}
     {rules.map(rule => {
       const field = fields.get(rule.field);
@@ -303,6 +403,7 @@ export default function SearchPanel({ active, folderPath, readonly, labels, refr
             {operators[field.type].map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select>
           <RuleValue key={rule.field} rule={rule} field={field} choices={choices} nodes={nodes}
+            allowCustom={draft.scope === "folders" && (rule.field === "camera" || rule.field === "lens")}
             onChange={patch => editRule(rule.key, patch)}/>
         </>}
       </div>;
@@ -313,16 +414,30 @@ export default function SearchPanel({ active, folderPath, readonly, labels, refr
       setRules(current => [...current, { key, field: "size", op: "gt", value: "50" }]);
     }}>+ Pridať kritérium</button>
     <div className="criteria-buttons">
-      <button type="submit">Hľadať</button>
+      <button type="submit" disabled={searching || needsFolders}>Hľadať</button>
       <button type="button" onClick={() => {
         setDraft(emptyDraft);
         setRules([]);
         setLoadedName(undefined);
         setSelectedId(undefined);
         setError("");
+        if (!searching) setProgress(undefined);
       }}>Vymazať</button>
     </div>
-    <small>EXIF kritériá vidia len súbory v EXIF indexe ({exif ? skNumber.format(indexed) : "…"})</small>
+    {(searching || progress?.phase === "cancelled" || !!progress?.message && progress.phase === "done") &&
+      <div className="criteria-progress">
+        <small role="status">{progress?.phase === "exif"
+          ? `Čítam EXIF ${skNumber.format(progress.done)} / ${skNumber.format(progress.total)} · nájdené ${skNumber.format(progress.found)}`
+          : progress?.phase === "cancelled" ? `Hľadanie zastavené · nájdené ${skNumber.format(progress.found)}`
+          : progress?.phase === "done" ? `Hľadanie dokončené · nájdené ${skNumber.format(progress.found)}`
+          : `Prechádzam priečinky… ${skNumber.format(progress?.done ?? 0)} súborov`}</small>
+        {progress?.message && progress.phase !== "error" && <small>{progress.message}</small>}
+        {searching && <button type="button" disabled={!progress?.token || stopping} onClick={() => void stop()}>
+          {stopping ? "Zastavujem…" : "Zastaviť"}
+        </button>}
+      </div>}
+    <small>{draft.scope === "folders" ? "Súborom mimo katalógu sa EXIF číta z disku – pri tisícoch fotiek to môže trvať niekoľko minút."
+      : `EXIF kritériá vidia len súbory v EXIF indexe (${exif ? skNumber.format(indexed) : "…"})`}</small>
     {error && <small role="alert">{error}</small>}
   </form>;
 }

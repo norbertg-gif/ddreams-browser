@@ -12,7 +12,7 @@ pub use counts::*;
 pub use filters::*;
 pub use folders::*;
 pub use open::*;
-pub(crate) use search::register_search_functions;
+pub(crate) use search::{SearchMode, SearchRule, SearchScope, matching_search_ids, register_search_functions, search_number};
 pub use search::{
     SavedSearch, SearchCriteria, SearchExifValues, delete_saved_search, list_saved_searches, save_search,
     search_exif_values,

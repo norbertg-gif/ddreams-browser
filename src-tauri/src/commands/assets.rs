@@ -4,6 +4,7 @@ use super::{
 };
 use crate::ai::AiState;
 use crate::db::{self, AssetFilter, Db};
+use crate::disk_search::DiskSearch;
 use crate::journal::{CatalogWriter, FileMetadataRefresh, ListedAsset};
 use crate::listing::{LIST_TIMEOUT, ListingService, system_time_iso};
 use std::collections::HashMap;
@@ -17,6 +18,20 @@ pub fn auto_categories(
     state: State<'_, AutoExifState>,
 ) -> Result<(Vec<crate::exif_index::Group>, crate::exif_index::Progress), String> {
     state.0.snapshot()
+}
+
+#[tauri::command(async)]
+pub fn start_folder_search(
+    app: tauri::AppHandle,
+    search: State<'_, Arc<DiskSearch>>,
+    criteria: db::SearchCriteria,
+) -> Result<String, String> {
+    search.inner().start(app, criteria)
+}
+
+#[tauri::command(async)]
+pub fn cancel_folder_search(search: State<'_, Arc<DiskSearch>>, token: String) -> Result<(), String> {
+    search.cancel(&token)
 }
 
 #[tauri::command(async)]
@@ -115,6 +130,7 @@ pub async fn get_assets(
     file_manager: State<'_, FileManagerState>,
     filter: AssetFilter,
 ) -> Result<db::AssetPage, String> {
+    let search = filter.is_folder_search().then(|| app.state::<Arc<DiskSearch>>().inner().clone());
     let (db, listing, formats, ai, writer, file_manager) = (
         state.0.clone(),
         listing.0.clone(),
@@ -124,6 +140,9 @@ pub async fn get_assets(
         file_manager.0.clone(),
     );
     tauri::async_runtime::spawn_blocking(move || {
+        if let Some(search) = search.as_ref().filter(|_| filter.sort != "similarity") {
+            return search.page(&filter);
+        }
         // Only the first page checks for new files and missing catalogue dates.
         if filter.kind == "folder" && filter.offset == 0 && writer.is_writable() {
             let _operation = file_manager.lock_operation()?;
@@ -136,7 +155,7 @@ pub async fn get_assets(
             && filter.kind != "people"
             && !(filter.kind == "special" && filter.value.as_deref() == Some("edit_pending"))
         {
-            similarity_page(&db, &listing, &formats, &filter, &ai.status(), |ids| {
+            similarity_page(&db, &listing, &formats, &filter, search.as_deref(), &ai.status(), |ids| {
                 ai.order_by_similarity(ids)
             })?
         } else if filter.kind == "folder" {
@@ -144,7 +163,9 @@ pub async fn get_assets(
         } else {
             db::assets_page(&db, &filter, &formats).map_err(|e| e.to_string())?
         };
-        if filter.kind == "folder" {
+        if search.is_some() {
+            return Ok(page);
+        } else if matches!(filter.kind.as_str(), "folder" | "search") {
             classify_page(&mut page);
         } else {
             refresh_catalog_page(&mut page, &writer);
@@ -159,6 +180,11 @@ pub async fn get_assets(
 pub async fn locate_asset(app: tauri::AppHandle, filter: AssetFilter, id: i64) -> Option<usize> {
     if filter.sort == "similarity" || matches!(filter.kind.as_str(), "ai" | "series" | "people") {
         return None;
+    }
+    if filter.is_folder_search() {
+        let search = app.state::<Arc<DiskSearch>>().inner().clone();
+        return tauri::async_runtime::spawn_blocking(move || search.locate(&filter, id))
+            .await.ok()?.ok().flatten();
     }
     let db = app.state::<DatabaseState>().0.clone();
     let listing = app.state::<ListingState>().0.clone();
@@ -277,10 +303,23 @@ pub fn get_asset_ids(
     state: State<'_, DatabaseState>,
     listing: State<'_, ListingState>,
     formats: State<'_, FormatsState>,
+    search: State<'_, Arc<DiskSearch>>,
+    ai: State<'_, AiState>,
     filter: AssetFilter,
     offset: i64,
     limit: i64,
 ) -> Result<Vec<i64>, String> {
+    if filter.is_folder_search() {
+        if filter.sort == "similarity" {
+            let mut page_filter = filter;
+            page_filter.offset = offset;
+            page_filter.limit = limit;
+            let page = similarity_page(&state.0, &listing.0, &formats.0, &page_filter,
+                Some(search.inner().as_ref()), &ai.0.status(), |ids| ai.0.order_by_similarity(ids))?;
+            return Ok(page.items.into_iter().map(|asset| asset.id).collect());
+        }
+        return search.ids(&filter, offset, limit);
+    }
     if filter.kind == "folder" {
         let mut f = filter;
         f.offset = offset;
@@ -320,6 +359,7 @@ pub(super) fn similarity_page(
     listing: &ListingService,
     formats: &crate::formats::FormatTable,
     filter: &AssetFilter,
+    search: Option<&DiskSearch>,
     status: &crate::ai::AiStatus,
     rank: impl FnOnce(Vec<i64>) -> Result<Vec<i64>, String>,
 ) -> Result<db::AssetPage, String> {
@@ -364,8 +404,12 @@ pub(super) fn similarity_page(
     let order = if let Some(order) = cached {
         order
     } else {
-        let (mut ids, total_size, folder, directories) = if base.kind == "folder" {
-            let (rows, total_size) = listing.ordered_rows(&base)?;
+        let disk_rows = search.map(|search| search.ordered_assets(&base)).transpose()?;
+        let (mut ids, total_size, folder, directories) = if base.kind == "folder" || disk_rows.is_some() {
+            let (rows, total_size) = match disk_rows {
+                Some(rows) => rows,
+                None => listing.ordered_rows(&base)?,
+            };
             let positions = rows.iter().enumerate().map(|(i, asset)| (asset.id, i)).collect();
             let ids = rows.iter().map(|asset| asset.id).collect::<Vec<_>>();
             let directories = rows.iter().take_while(|asset| asset.is_directory).count();
@@ -376,8 +420,12 @@ pub(super) fn similarity_page(
             (ids.as_ref().clone(), total_size, None, 0)
         };
         if status.available && directories < ids.len() {
-            let ranked = rank(ids[directories..].to_vec())?;
-            rank_similarity_ids(&mut ids[directories..], &ranked);
+            let candidates = ids[directories..].iter().copied()
+                .filter(|&id| search.is_none() || id >= 0).collect::<Vec<_>>();
+            if !candidates.is_empty() {
+                let ranked = rank(candidates)?;
+                rank_similarity_ids(&mut ids[directories..], &ranked);
+            }
         }
         let order = Arc::new(SimilarityOrder {
             ids,

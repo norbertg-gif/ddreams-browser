@@ -50,17 +50,63 @@
   flex: 1;
 }
 
-.criteria-scope-path {
+.criteria-search .criteria-folder,
+.criteria-search .criteria-progress {
+  display: flex;
+  align-items: start;
+  gap: 0.4rem;
+}
+
+.criteria-search .criteria-folder span,
+.criteria-search .criteria-progress small {
+  flex: 1;
   overflow-wrap: anywhere;
 }
 
-/* Normal (not dimmed) text: dimmed controls looked disabled. */
-.criteria-search,
-.criteria-search :is(input, select, button, option):not(:disabled) {
+.criteria-search .criteria-progress {
+  flex-direction: column;
+}
+
+/* Dark fields like the other panels; the default white field made the light text look disabled. */
+.criteria-search :is(input, select) {
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 1px;
+  color: var(--bright);
+  height: 25px;
+  padding: 0 6px;
+  outline: 0;
+}
+
+.criteria-search :is(input, select):focus {
+  border-color: var(--accent);
+}
+
+.criteria-search option,
+.criteria-search optgroup {
+  background: var(--panel2);
+  color: var(--bright);
+}
+
+.criteria-search :is(input, select, button):disabled {
+  opacity: 0.45;
+}
+
+.criteria-search {
   color: var(--text);
 }
 
 .criteria-search :is(input, select)::placeholder {
   color: var(--text);
   opacity: 0.55;
+}
+
+/* "Hľadať" is the main action of the panel. */
+.criteria-search button[type="submit"]:not(:disabled) {
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: 3px;
+  color: #10161d;
+  font-weight: 600;
+  padding: 3px 14px;
 }

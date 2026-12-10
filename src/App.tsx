@@ -508,11 +508,11 @@ export default function App() {
           readonly={!!appInfo?.readonly}
           labels={availableLabels}
           refreshToken={refreshTick}
-          onSearch={(criteria, savedName) => {
+          onSearch={(criteria, savedName, searchToken) => {
             const count = criteria.rules.length;
             const unit = count === 1 ? "kritérium" : count >= 2 && count <= 4 ? "kritériá" : "kritérií";
             setCenterMode("grid");
-            navigate({ kind: "search", criteria, title: savedName ?? `Hľadanie: ${count} ${unit}` });
+            navigate({ kind: "search", criteria, searchToken, title: savedName ?? `Hľadanie: ${count} ${unit}` });
             setFilters(filters);
             setQuery(query);
             setQueryDebounced(query);

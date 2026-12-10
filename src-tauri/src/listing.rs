@@ -1,6 +1,6 @@
 use crate::{db::{self, Asset, AssetFilter, AssetPage, Db}, formats::FormatTable};
 use crate::journal::{CatalogWriter, FileMetadataRefresh};
-use std::{collections::{BTreeMap, HashMap, HashSet, hash_map::DefaultHasher}, hash::{Hash, Hasher}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicI64, AtomicU64, Ordering}, mpsc}, time::{Duration, Instant}};
+use std::{collections::{BTreeMap, HashMap, HashSet, hash_map::DefaultHasher}, hash::{Hash, Hasher}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering}, mpsc}, time::{Duration, Instant, SystemTime}};
 
 pub(crate) const LIST_TIMEOUT: Duration = Duration::from_secs(2);
 const OFFLINE_RETRY: Duration = Duration::from_secs(8);
@@ -44,6 +44,7 @@ pub struct ListingService {
     formats: std::sync::Arc<FormatTable>,
     exif: std::sync::OnceLock<Arc<crate::exiftool::ExifTool>>,
     temporary: std::sync::Mutex<TemporaryEntries>,
+    search_results: std::sync::Mutex<Vec<std::sync::Weak<crate::disk_search::SearchRows>>>,
     listings: std::sync::Mutex<HashMap<String, CachedListing>>,
     checking: std::sync::Mutex<HashSet<String>>,
     prepared: std::sync::Mutex<Option<PreparedListing>>,
@@ -89,7 +90,7 @@ impl ListingService {
     }
 
     pub(crate) fn with_writer(db: Db, formats: Arc<FormatTable>, writer: Arc<CatalogWriter>) -> Arc<Self> {
-        Arc::new(Self { db, writer, formats, exif: Default::default(), temporary: std::sync::Mutex::new(TemporaryEntries::default()), listings: std::sync::Mutex::new(HashMap::new()), checking: std::sync::Mutex::new(HashSet::new()), prepared: std::sync::Mutex::new(None), next_id: AtomicI64::new(-10_000_000), revision: AtomicU64::new(0) })
+        Arc::new(Self { db, writer, formats, exif: Default::default(), temporary: std::sync::Mutex::new(TemporaryEntries::default()), search_results: Default::default(), listings: std::sync::Mutex::new(HashMap::new()), checking: std::sync::Mutex::new(HashSet::new()), prepared: std::sync::Mutex::new(None), next_id: AtomicI64::new(-10_000_000), revision: AtomicU64::new(0) })
     }
 
     pub(crate) fn set_exif_tool(&self, exif: Arc<crate::exiftool::ExifTool>) {
@@ -147,7 +148,7 @@ impl ListingService {
         // Both the caller and worker hold the marker through completion, including a timeout.
         let worker = check.clone();
         if std::thread::Builder::new().spawn(move || {
-            let result = read_directory(Path::new(&path), &worker.service.formats, false);
+            let result = read_directory(Path::new(&path), &worker.service.formats, false, None);
             drop(worker);
             let _ = tx.send(result);
         }).is_err() {
@@ -208,13 +209,7 @@ impl ListingService {
                 if !offline || cached.when.elapsed() < OFFLINE_RETRY { return (cached.rows.clone(), offline); }
             }
         }
-        let (tx, rx) = mpsc::sync_channel(1);
-        let root = PathBuf::from(path);
-        let formats = self.formats.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(read_directory(&root, &formats, true));
-        });
-        let (signature, disk) = match rx.recv_timeout(LIST_TIMEOUT) { Ok(Ok(v)) => v, _ => {
+        let rows = match self.scan_listing(path, folder_ids, None, &mut HashMap::new()) { Ok(rows) => rows, Err(_) => {
             let mut rows = Vec::new();
             if let Ok(context) = db::folder_disk_context(&self.db, folder_ids) {
                 for (_, _, assets) in context { rows.extend(assets.into_iter().filter(|a| !a.ext.is_empty() && !self.formats.is_hidden(&a.ext)).map(|mut a| { a.offline = true; a })); }
@@ -223,25 +218,80 @@ impl ListingService {
             self.remember_listing(key, rows.clone(), None);
             return (rows, true);
         }};
-        let parent_folder_id = db::folder_by_path(&self.db, path).ok().flatten().map(|folder| folder.id)
-            .or_else(|| match folder_ids { [id] if *id > 0 => Some(*id), _ => None });
+        (rows, false)
+    }
+
+    pub(crate) fn search_directory(
+        &self, path: &str, folder_ids: &[i64], cancelled: &Arc<AtomicBool>,
+    ) -> Result<(Arc<Vec<Asset>>, HashMap<i64, (u64, SystemTime)>), String> {
+        let mut stamps = HashMap::new();
+        let rows = self.scan_listing(path, folder_ids, Some(cancelled), &mut stamps)?;
+        Ok((rows, stamps))
+    }
+
+    pub(crate) fn remember_search_results(&self, rows: &Arc<crate::disk_search::SearchRows>) {
+        if let Ok(mut results) = self.search_results.lock() {
+            results.retain(|entry| entry.strong_count() > 0);
+            results.push(Arc::downgrade(rows));
+        }
+    }
+
+    fn scan_listing(
+        &self, path: &str, folder_ids: &[i64], cancelled: Option<&Arc<AtomicBool>>,
+        stamps: &mut HashMap<i64, (u64, SystemTime)>,
+    ) -> Result<Arc<Vec<Asset>>, String> {
+        let search = cancelled.is_some();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let root = PathBuf::from(path);
+        let formats = self.formats.clone();
+        let worker_cancel = cancelled.cloned();
+        std::thread::Builder::new().spawn(move || {
+            let _ = tx.send(read_directory(&root, &formats, true, worker_cancel.as_deref()));
+        }).map_err(|error| error.to_string())?;
+        let result = if let Some(cancelled) = cancelled {
+            loop {
+                if cancelled.load(Ordering::Relaxed) { return Err("Hľadanie bolo zastavené.".into()); }
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    result => break result,
+                }
+            }
+        } else {
+            rx.recv_timeout(LIST_TIMEOUT)
+        };
+        let (signature, disk) = result.map_err(|error| error.to_string())?.map_err(|error| error.to_string())?;
+        let key = normalize(path);
+        let parent_folder_id = if search {
+            folder_ids.first().copied()
+        } else {
+            db::folder_by_path(&self.db, path).ok().flatten().map(|folder| folder.id)
+                .or_else(|| match folder_ids { [id] if *id > 0 => Some(*id), _ => None })
+        };
         // Also match against the catalogue folder found by path: a folder catalogued just now (auto-catalogue
         // of an included folder) isn't among the ids the UI sent with the request.
         let mut context_ids = folder_ids.to_vec();
         if let Some(id) = parent_folder_id { if !context_ids.contains(&id) { context_ids.push(id); } }
-        let contexts = db::folder_disk_context(&self.db, &context_ids).unwrap_or_default();
+        let contexts = match db::folder_disk_context(&self.db, &context_ids) {
+            Ok(contexts) => contexts,
+            Err(error) if search => return Err(error.to_string()),
+            Err(_) => Vec::new(),
+        };
         let mut known = HashMap::<String, Asset>::new();
         for (_, catalog_path, assets) in contexts { if normalize(&catalog_path)==key { for asset in assets { known.insert(asset.name.to_lowercase(), asset); } } }
-        let folder_paths = disk.iter().filter(|(_, _, meta)| meta.is_dir()).map(|(path, _, _)| path.to_string_lossy().to_string()).collect::<Vec<_>>();
-        let matched_folders = db::folders_by_paths(&self.db, &folder_paths).unwrap_or_else(|_| folder_paths.iter().filter_map(|path| db::folder_by_path(&self.db, path).ok().flatten().map(|folder| (path.clone(), folder))).collect());
+        let matched_folders = if search { HashMap::new() } else {
+            let folder_paths = disk.iter().filter(|(_, _, meta)| meta.is_dir()).map(|(path, _, _)| path.to_string_lossy().to_string()).collect::<Vec<_>>();
+            db::folders_by_paths(&self.db, &folder_paths).unwrap_or_else(|_| folder_paths.iter().filter_map(|path| db::folder_by_path(&self.db, path).ok().flatten().map(|folder| (path.clone(), folder))).collect())
+        };
         let mut rows = Vec::with_capacity(disk.len());
         let mut metadata_refreshes = Vec::new();
-        let writable = self.writer.is_writable();
+        let writable = !search && self.writer.is_writable();
         for (full, name, meta) in disk {
+            if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) { break; }
             let is_dir = meta.is_dir();
+            if search && !searchable_entry(&meta) { continue; }
             let ext = if is_dir { String::new() } else { full.extension().unwrap_or_default().to_string_lossy().trim_start_matches('.').to_ascii_lowercase() };
             let matched_folder = if is_dir { matched_folders.get(full.to_string_lossy().as_ref()).map(|f| f.id) } else { None };
-            let catalog_asset = known.remove(&name.to_lowercase());
+            let catalog_asset = if search && is_dir { None } else { known.remove(&name.to_lowercase()) };
             let size = if is_dir { 0.0 } else { meta.len() as f64 };
             let observed_modified = meta.modified().ok();
             let modified = observed_modified.map(system_time_iso);
@@ -265,24 +315,29 @@ impl ListingService {
             asset.path = Some(full.to_string_lossy().to_string());
             asset.is_directory = is_dir;
             asset.offline = false;
-            if asset.id <= -10_000_000 {
+            if asset.id <= -10_000_000 && !(search && is_dir) {
                 if let Ok(mut entries) = self.temporary.lock() {
                     if let Some(path) = &asset.path {
                         if let Some(id) = entries.paths.get(&TemporaryEntries::path_key(path, is_dir)) { asset.id = *id; }
                     }
                     entries.insert(asset.clone(), folder_ids.first().copied());
                 }
+                if let Some(modified) = observed_modified.filter(|_| search) {
+                    stamps.insert(asset.id, (meta.len(), modified));
+                }
             }
             rows.push(asset);
         }
-        rows.sort_by(|a,b| a.is_directory.cmp(&b.is_directory).reverse().then_with(||a.name.to_lowercase().cmp(&b.name.to_lowercase())).then(a.id.cmp(&b.id)));
+        if !search { rows.sort_by(|a,b| a.is_directory.cmp(&b.is_directory).reverse().then_with(||a.name.to_lowercase().cmp(&b.name.to_lowercase())).then(a.id.cmp(&b.id))); }
         let rows = Arc::new(rows);
-        match self.writer.refresh_file_metadata(&metadata_refreshes) {
-            Ok(()) => self.remember_listing(key, rows.clone(), Some(signature)),
-            // Return the disk rows even on failure and let the next listing retry persistence.
-            Err(error) => eprintln!("Could not refresh catalog file metadata for {path}: {error}"),
+        if !search {
+            match self.writer.refresh_file_metadata(&metadata_refreshes) {
+                Ok(()) => self.remember_listing(key, rows.clone(), Some(signature)),
+                // Return the disk rows even on failure and let the next listing retry persistence.
+                Err(error) => eprintln!("Could not refresh catalog file metadata for {path}: {error}"),
+            }
         }
-        (rows, false)
+        Ok(rows)
     }
 
     fn folder_of_filter(&self, filter: &AssetFilter) -> Result<(String, Vec<i64>), String> {
@@ -359,6 +414,8 @@ impl ListingService {
     pub fn asset(&self, id: i64) -> Option<Asset> { {
         if let Some(asset) = self.temporary.lock().ok()?.entries.get(&id).cloned() { return Some(asset); }
         if id > -10_000_000 { return None; }
+        if let Some(asset) = self.search_results.lock().ok()?.iter().rev().filter_map(std::sync::Weak::upgrade)
+            .find_map(|rows| rows.asset(id).cloned()) { return Some(asset); }
         self.listings.lock().ok()?.values().find_map(|cached| cached.rows.iter().find(|a| a.id == id).cloned())
     } }
     #[cfg(test)]
@@ -549,7 +606,7 @@ mod listing_cache_tests {
     fn directory_signature_tracks_visible_entry_changes() {
         let dir = TempDir::new();
         let formats = FormatTable::load_selected(None);
-        let signature = || read_directory(&dir.0, &formats, false).unwrap().0;
+        let signature = || read_directory(&dir.0, &formats, false, None).unwrap().0;
         let empty = signature();
         assert_eq!(signature(), empty);
         std::fs::write(dir.0.join(".ignored.jpg"), b"ignored").unwrap();
@@ -560,7 +617,7 @@ mod listing_cache_tests {
         let added = signature();
         assert_ne!(added, empty);
         assert_eq!(signature(), added);
-        assert_eq!(read_directory(&dir.0, &formats, true).unwrap().0, added);
+        assert_eq!(read_directory(&dir.0, &formats, true, None).unwrap().0, added);
         std::fs::OpenOptions::new().write(true).open(&file).unwrap()
             .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000)).unwrap();
         let modified = signature();
@@ -609,10 +666,13 @@ mod listing_cache_tests {
 
 type DiskEntry = (PathBuf, String, std::fs::Metadata);
 
-fn read_directory(path: &Path, formats: &FormatTable, collect_rows: bool) -> std::io::Result<(DirectorySignature, Vec<DiskEntry>)> {
+fn read_directory(
+    path: &Path, formats: &FormatTable, collect_rows: bool, cancelled: Option<&AtomicBool>,
+) -> std::io::Result<(DirectorySignature, Vec<DiskEntry>)> {
     let mut signature = DirectorySignature::default();
     let mut rows = Vec::new();
     for item in std::fs::read_dir(path)? {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) { break; }
         let (entry, metadata) = match item.and_then(|entry| {
             let metadata = entry.metadata()?;
             Ok((entry, metadata))
@@ -642,6 +702,15 @@ fn read_directory(path: &Path, formats: &FormatTable, collect_rows: bool) -> std
 }
 
 fn normalize(path: &str) -> String { path.trim_end_matches(['\\','/']).replace('/',"\\").to_lowercase() }
+fn searchable_entry(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Avoid recursing through junctions and directory links.
+        if metadata.is_dir() && metadata.file_attributes() & 0x400 != 0 { return false; }
+    }
+    metadata.is_dir() || metadata.is_file()
+}
 fn hidden_or_ignored(name: &str, metadata: &std::fs::Metadata, formats: &FormatTable) -> bool {
     let lower=name.to_ascii_lowercase();
     let ext=Path::new(name).extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();

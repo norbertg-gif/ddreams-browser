@@ -292,6 +292,7 @@ mod tests {
             date_source: Some(source.into()),
             date_no_date: false,
             criteria: None,
+            search_token: None,
         }
     }
     #[test]

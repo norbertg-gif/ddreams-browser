@@ -1,9 +1,10 @@
 use super::ValueCount;
 use super::filters::{next_date, valid_date_sql};
-use rusqlite::{Connection, functions::FunctionFlags, types::Value};
+use rusqlite::{Connection, functions::FunctionFlags, params_from_iter, types::Value};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export, export_to = "./"))]
@@ -12,7 +13,42 @@ pub struct SearchCriteria {
     pub scope: SearchScope,
     #[cfg_attr(test, ts(optional = nullable))]
     pub folder_path: Option<String>,
+    pub folders: Vec<String>,
     pub rules: Vec<SearchRule>,
+}
+
+impl<'de> Deserialize<'de> for SearchCriteria {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Input {
+            mode: SearchMode,
+            scope: String,
+            folder_path: Option<String>,
+            #[serde(default)]
+            folders: Vec<String>,
+            rules: Vec<SearchRule>,
+        }
+        let input = Input::deserialize(deserializer)?;
+        let (scope, folders) = match input.scope.as_str() {
+            "catalog" => (SearchScope::Catalog, input.folders),
+            "folders" => (SearchScope::Folders, input.folders),
+            "folder" => (SearchScope::Folders, input.folder_path.into_iter().collect()),
+            other => {
+                return Err(serde::de::Error::unknown_variant(
+                    other,
+                    &["catalog", "folders", "folder"],
+                ));
+            }
+        };
+        Ok(Self {
+            mode: input.mode,
+            scope,
+            folder_path: None,
+            folders,
+            rules: input.rules,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -30,7 +66,7 @@ pub enum SearchMode {
 #[cfg_attr(test, ts(export, export_to = "./"))]
 pub enum SearchScope {
     Catalog,
-    Folder,
+    Folders,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -71,25 +107,32 @@ pub(super) fn add_search_filter(
     sql: &mut String,
     args: &mut Vec<Value>,
 ) {
-    let Some(criteria) = criteria else {
+    let Some(criteria) = criteria.filter(|criteria| criteria.scope == SearchScope::Catalog) else {
         sql.push_str(" AND 0");
         return;
     };
-    if criteria.scope == SearchScope::Folder {
-        let Some(path) = criteria.folder_path.as_deref().filter(|path| !path.is_empty()) else {
-            sql.push_str(" AND 0");
-            return;
-        };
-        let path = crate::journal::normalize_fs_path(path);
-        // Include the separator in the prefix so Photos2 is outside Photos.
-        sql.push_str(
-            r" AND a.folder_id IN (
-            SELECT id FROM folders
-            WHERE instr(ddreams_search_lower(rtrim(replace(path,'/','\'),'\')) || '\', ?) = 1
-        )",
-        );
-        args.push(format!("{path}\\").into());
+    add_rules(conn, criteria, sql, args);
+}
+
+/// Listing has already limited these IDs to files observed on disk.
+pub(crate) fn matching_search_ids(
+    conn: &Connection,
+    criteria: &SearchCriteria,
+    ids: &[i64],
+) -> rusqlite::Result<HashSet<i64>> {
+    if ids.is_empty() || criteria.rules.is_empty() {
+        return Ok(ids.iter().copied().collect());
     }
+    let marks = vec!["?"; ids.len()].join(",");
+    let mut sql = format!("SELECT a.id FROM assets a WHERE a.id IN ({marks})");
+    let mut args = ids.iter().copied().map(Value::from).collect();
+    add_rules(conn, criteria, &mut sql, &mut args);
+    conn.prepare(&sql)?
+        .query_map(params_from_iter(args.iter()), |row| row.get(0))?
+        .collect()
+}
+
+fn add_rules(conn: &Connection, criteria: &SearchCriteria, sql: &mut String, args: &mut Vec<Value>) {
     if criteria.rules.is_empty() {
         return;
     }
@@ -180,15 +223,7 @@ fn bool_rule(predicate: &str, op: &str) -> Option<String> {
 }
 
 fn number_rule(column: &str, rule: &SearchRule, args: &mut Vec<Value>) -> Option<String> {
-    let parse = |value: &str| {
-        let value = value.trim();
-        let number = match (rule.field.as_str(), value.split_once('/')) {
-            ("exposure", Some((n, d))) => n.trim().parse::<f64>().ok()? / d.trim().parse::<f64>().ok()?,
-            ("size", _) => value.parse::<f64>().ok()? * (1024.0 * 1024.0),
-            _ => value.parse::<f64>().ok()?,
-        };
-        number.is_finite().then_some(number)
-    };
+    let parse = |value: &str| search_number(&rule.field, value);
     let operator = match rule.op.as_str() {
         "empty" => return Some(format!("{column} IS NULL")),
         "eq" => "=",
@@ -208,6 +243,16 @@ fn number_rule(column: &str, rule: &SearchRule, args: &mut Vec<Value>) -> Option
     };
     args.push(parse(rule.value.as_deref()?)?.into());
     Some(format!("{column}{operator}?"))
+}
+
+pub(crate) fn search_number(field: &str, value: &str) -> Option<f64> {
+    let value = value.trim();
+    let number = match (field, value.split_once('/')) {
+        ("exposure", Some((n, d))) => n.trim().parse::<f64>().ok()? / d.trim().parse::<f64>().ok()?,
+        ("size", _) => value.parse::<f64>().ok()? * (1024.0 * 1024.0),
+        _ => value.parse::<f64>().ok()?,
+    };
+    number.is_finite().then_some(number)
 }
 
 fn date_rule(column: &str, rule: &SearchRule, args: &mut Vec<Value>) -> Option<String> {

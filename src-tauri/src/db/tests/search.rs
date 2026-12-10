@@ -60,6 +60,7 @@ fn criteria(rules: Vec<SearchRule>) -> SearchCriteria {
         mode: SearchMode::All,
         scope: SearchScope::Catalog,
         folder_path: None,
+        folders: Vec::new(),
         rules,
     }
 }
@@ -172,14 +173,11 @@ fn rules_are_grouped_under_the_scope_and_regular_filters() {
     assert_eq!(ids(&conn, search.clone(), json!({})), [2]);
     search.mode = SearchMode::Any;
     assert_eq!(ids(&conn, search, json!({})), [2, 3, 5]);
-    let mut search = SearchCriteria {
+    let search = SearchCriteria {
         mode: SearchMode::Any,
-        scope: SearchScope::Folder,
-        folder_path: Some("d:/ŽILINA/".into()),
-        rules: vec![],
+        rules: vec![rule("size", "gt", "45"), rule("label", "eq", "červený")],
+        ..criteria(vec![])
     };
-    assert_eq!(ids(&conn, search.clone(), json!({})), [1, 2, 5, 7]);
-    search.rules = vec![rule("size", "gt", "45"), rule("label", "eq", "červený")];
     assert_eq!(
         ids(
             &conn,
@@ -195,6 +193,37 @@ fn rules_are_grouped_under_the_scope_and_regular_filters() {
 }
 
 #[test]
+fn legacy_folder_scope_loads_as_a_folder_list() {
+    let criteria: SearchCriteria = serde_json::from_value(json!({
+        "mode": "all", "scope": "folder", "folderPath": "D:/Žilina", "rules": [],
+    }))
+    .unwrap();
+    assert_eq!(criteria.scope, SearchScope::Folders);
+    assert_eq!(criteria.folders, ["D:/Žilina"]);
+    assert!(criteria.folder_path.is_none());
+    let modern: SearchCriteria = serde_json::from_value(json!({
+        "mode": "any", "scope": "folders", "folderPath": "D:/Ignorovať", "rules": [],
+    }))
+    .unwrap();
+    assert!(modern.folders.is_empty());
+}
+
+#[test]
+fn disk_search_uses_catalog_rules_only_for_passed_ids() {
+    let conn = fixture();
+    let search = SearchCriteria {
+        scope: SearchScope::Folders,
+        folders: vec!["D:/Žilina".into()],
+        ..criteria(vec![rule("size", "gt", "50")])
+    };
+    assert_eq!(
+        super::matching_search_ids(&conn, &search, &[1, 3]).unwrap(),
+        std::collections::HashSet::from([3])
+    );
+    assert!(ids(&conn, search, json!({})).is_empty());
+}
+
+#[test]
 fn saved_searches_migrate_overwrite_by_name_and_delete() {
     let mut conn = fixture();
     conn.execute_batch(
@@ -205,7 +234,11 @@ fn saved_searches_migrate_overwrite_by_name_and_delete() {
     assert!(list_saved_searches(&conn).unwrap().is_empty());
     crate::schema::migrate_catalog(&mut conn).unwrap();
     let first = save_search(&conn, "Prvy", &criteria(vec![])).unwrap();
-    let updated = criteria(vec![rule("category", "hasNot", "10")]);
+    let updated = SearchCriteria {
+        scope: SearchScope::Folders,
+        folders: vec!["D:/Žilina".into(), "C:/Fotky".into()],
+        ..criteria(vec![rule("category", "hasNot", "10")])
+    };
     let second = save_search(&conn, "PRVY", &updated).unwrap();
     assert_eq!(second.id, first.id);
     assert_eq!(second.created, first.created);

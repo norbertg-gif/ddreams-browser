@@ -3,4 +3,4 @@ import type { SearchMode } from "./SearchMode";
 import type { SearchRule } from "./SearchRule";
 import type { SearchScope } from "./SearchScope";
 
-export type SearchCriteria = { mode: SearchMode, scope: SearchScope, folderPath?: string | null, rules: Array<SearchRule>, };
+export type SearchCriteria = { mode: SearchMode, scope: SearchScope, folderPath?: string | null, folders: Array<string>, rules: Array<SearchRule>, };

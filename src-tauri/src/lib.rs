@@ -5,6 +5,7 @@ mod backup;
 mod calendar;
 mod colors;
 mod db;
+mod disk_search;
 mod display_metadata;
 mod exiftool;
 mod exif_index;
@@ -54,6 +55,7 @@ pub fn run() {
     let writer = Arc::new(journal::CatalogWriter::new(db.clone(), !paths.readonly));
     let listing = listing::ListingService::with_writer(db.clone(), formats.clone(), writer.clone());
     listing.set_exif_tool(exif.clone());
+    let disk_search = Arc::new(disk_search::DiskSearch::new(db.clone(), listing.clone(), formats.clone(), paths.exiftool.clone()));
     let calendar = calendar::CalendarService::new(background_db.clone(), formats.clone());
     // RAW plugin lives next to the AI module (modules/raw or <repo>/raw) and uses the same Python runtime.
     let raw_plugin = paths.ai_python.clone().zip(paths.ai_script.parent().and_then(|p| p.parent()).map(|p| p.join("raw").join("ddreams_raw.py")))
@@ -95,6 +97,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| { setup_ai.set_app(app.handle().clone()); Ok(()) })
         .manage(commands::AutoExifState(auto_exif))
+        .manage(disk_search)
         .manage(DatabaseState(db))
         .manage(commands::BackgroundDbState(background_db))
         .manage(ExifState(exif))
@@ -174,6 +177,9 @@ pub fn run() {
             commands::save_search,
             commands::delete_saved_search,
             commands::search_exif_values,
+            commands::start_folder_search,
+            commands::cancel_folder_search,
+            commands::pick_folder,
             commands::gps_points,
             commands::ai_status,
             commands::ai_start,

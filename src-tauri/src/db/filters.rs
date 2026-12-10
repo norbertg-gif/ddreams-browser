@@ -96,6 +96,16 @@ pub struct AssetFilter {
     #[cfg_attr(test, ts(optional = nullable))]
     #[serde(default)]
     pub criteria: Option<SearchCriteria>,
+    #[cfg_attr(test, ts(optional = nullable))]
+    #[serde(default)]
+    pub search_token: Option<String>,
+}
+
+impl AssetFilter {
+    pub(crate) fn is_folder_search(&self) -> bool {
+        self.kind == "search"
+            && self.criteria.as_ref().is_some_and(|criteria| criteria.scope == super::SearchScope::Folders)
+    }
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]

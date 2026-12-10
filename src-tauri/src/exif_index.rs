@@ -447,14 +447,14 @@ pub(crate) const INDEX_TAGS: &[&str] = &[
 
 #[derive(Serialize)]
 pub(crate) struct IndexValues {
-    camera: Option<String>,
-    lens: Option<String>,
-    iso: Option<i64>,
-    aperture: Option<f64>,
-    exposure: Option<f64>,
-    focal: Option<i64>,
-    lat: Option<f64>,
-    lon: Option<f64>,
+    pub(crate) camera: Option<String>,
+    pub(crate) lens: Option<String>,
+    pub(crate) iso: Option<i64>,
+    pub(crate) aperture: Option<f64>,
+    pub(crate) exposure: Option<f64>,
+    pub(crate) focal: Option<i64>,
+    pub(crate) lat: Option<f64>,
+    pub(crate) lon: Option<f64>,
     alt: Option<f64>,
 }
 
