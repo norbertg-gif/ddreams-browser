@@ -49,7 +49,7 @@ test("adds a section as its own tab and moves an existing pane with its sections
   let layout = moveDockItem(defaultLayout(), section("ai.aiSuggestions"),
     { kind: "tab", group: "g-nav", before: "calendar" });
   const standalone = layout.left[0].active;
-  assert.deepEqual(layout.left[0].panels, ["folders", standalone, "calendar"]);
+  assert.deepEqual(layout.left[0].panels, ["folders", standalone, "calendar", "search"]);
   assert.deepEqual(layout.sections[standalone], ["ai.aiSuggestions"]);
   const items = layout.sections.catalog;
   layout = moveDockItem(layout, tab("catalog"), { kind: "tab", group: "g-nav" });
@@ -100,7 +100,7 @@ test("migrates the exact old arrangement and respects hidden and detached sectio
     right: [{ id: "right-custom", panels: ["ai", "calendar", "properties"], active: "ai", width: 203, collapsed: false }],
   };
   let layout = normalizeDockLayout(legacy, { "ai.aiClusters": true });
-  assert.deepEqual(layout.left, legacy.left);
+  assert.deepEqual(layout.left, [{ ...legacy.left[0], panels: ["catalog", "folders", "search"] }]);
   assert.deepEqual(layout.right, legacy.right);
   assert.deepEqual(layout.sections.catalog, defaultLayout().sections.catalog);
   assert.equal(sectionCollapsed(layout, "ai.aiClusters"), true);
@@ -111,4 +111,20 @@ test("migrates the exact old arrangement and respects hidden and detached sectio
   assert.ok(reloaded.hidden.includes("catalog.special"));
   assert.ok(!reloaded.sections.catalog.includes("catalog.unknownFaces"));
   assertUniqueSections(reloaded);
+});
+
+test("adds Search to a saved layout without changing the existing tabs, sections or active pane", () => {
+  const modern = hideSection(defaultLayout(), "catalog.people");
+  modern.left[0] = { id: "custom", panels: ["calendar", "folders"], active: "calendar", width: 455, collapsed: true };
+  modern.right = modern.right.map(group => ({ ...group, collapsed: false }));
+  const migrated = normalizeDockLayout(modern);
+  assert.deepEqual(migrated, {
+    ...modern, left: [{ ...modern.left[0], panels: ["calendar", "folders", "search"] }],
+  });
+  assert.deepEqual(modern.left[0].panels, ["calendar", "folders"]);
+  const moved = moveDockItem(migrated, tab("search"), { kind: "tab", group: "g-catalog" });
+  const restored = normalizeDockLayout({ ...moved, searchHidden: true });
+  assert.equal(restored.searchHidden, true);
+  assert.deepEqual(restored.right.at(-1).panels, ["catalog", "search"]);
+  assert.ok(!restored.left[0].panels.includes("search"));
 });

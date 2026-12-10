@@ -1,0 +1,55 @@
+.criteria-dock-tabs > button:not(.dock-collapse) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.criteria-dock-tabs > .dock-collapse {
+  flex-shrink: 0;
+}
+
+.criteria-search,
+.criteria-fields,
+.criteria-rule {
+  display: grid;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+.criteria-search {
+  align-content: start;
+  gap: 0.65rem;
+  overflow: auto;
+  padding: 0.65rem;
+}
+
+.criteria-rule {
+  border-top: 1px solid var(--border, #555);
+  padding-top: 0.55rem;
+}
+
+.criteria-rule-header,
+.criteria-value,
+.criteria-buttons {
+  display: flex;
+  gap: 0.35rem;
+  align-items: center;
+}
+
+.criteria-buttons {
+  flex-wrap: wrap;
+}
+
+.criteria-search :is(input, select) {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.criteria-rule-header select,
+.criteria-value input {
+  flex: 1;
+}
+
+.criteria-scope-path {
+  overflow-wrap: anywhere;
+}

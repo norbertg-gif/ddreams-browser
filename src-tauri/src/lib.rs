@@ -170,6 +170,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_app_info,
             commands::auto_categories,
+            commands::list_saved_searches,
+            commands::save_search,
+            commands::delete_saved_search,
+            commands::search_exif_values,
             commands::gps_points,
             commands::ai_status,
             commands::ai_start,

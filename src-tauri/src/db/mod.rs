@@ -4,6 +4,7 @@ mod counts;
 mod filters;
 mod folders;
 mod open;
+mod search;
 
 pub use assets::*;
 pub use catalog::*;
@@ -11,6 +12,15 @@ pub use counts::*;
 pub use filters::*;
 pub use folders::*;
 pub use open::*;
+pub(crate) use search::register_search_functions;
+pub use search::{
+    SavedSearch, SearchCriteria, SearchExifValues, delete_saved_search, list_saved_searches, save_search,
+    search_exif_values,
+};
+
+#[cfg(test)]
+#[path = "tests/search.rs"]
+mod search_tests;
 
 // Register test suites here to preserve their original harness paths.
 #[cfg(test)]

@@ -1,4 +1,5 @@
 use super::assets::Asset;
+use super::search::{SearchCriteria, add_search_filter};
 use crate::formats::FormatTable;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -92,6 +93,9 @@ pub struct AssetFilter {
     #[cfg_attr(test, ts(optional = nullable))]
     #[serde(default)]
     pub date_no_date: bool,
+    #[cfg_attr(test, ts(optional = nullable))]
+    #[serde(default)]
+    pub criteria: Option<SearchCriteria>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -445,6 +449,7 @@ pub(super) fn catalog_asset_filter(
         where_sql.push_str(" AND a.id=m.asset_id");
     }
     match filter.kind.as_str() {
+        "search" => add_search_filter(conn, filter.criteria.as_ref(), &mut where_sql, &mut args),
         "auto" => {
             let pair = filter.value.as_deref().and_then(|v| v.split_once('\t'));
             if let Some((group, field, value)) =

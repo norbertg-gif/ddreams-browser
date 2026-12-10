@@ -7,6 +7,12 @@ export type HelpBlock =
 export type HelpTopic = { id: string; title: string; keywords: string[]; blocks: HelpBlock[] };
 
 export const helpTopics: HelpTopic[] = [
+  { id: "criteria-search", title: "Hľadanie podľa kritérií", keywords: ["filter", "EXIF", "kritériá", "GPS"], blocks: [
+    { type: "steps", items: ["Na záložke Hľadanie pridajte kritériá. Pri každom vyberte pole, operátor a podľa potreby hodnotu.", "Zvoľte, či majú platiť všetky kritériá alebo aspoň jedno. Hľadať môžete v celom katalógu alebo v aktuálnom priečinku s podpriečinkami.", "Kliknite na Hľadať alebo stlačte Enter v poli hodnoty. Výsledky môžete ďalej zúžiť cez Filtre a textové pole v hornej lište."] },
+    { type: "paragraph", text: "Uložiť ako… uloží kritériá v katalógu. Existujúci názov prepíše uložené hľadanie. Načítať obnoví jeho kritériá v paneli." },
+    { type: "note", text: "EXIF kritériá pracujú s EXIF indexom. Pri voľbe Je prázdne sa započítajú aj súbory bez záznamu v indexe. Expozičný čas možno zadať ako 1/250 alebo 2 sekundy." },
+    { type: "shortcuts", rows: [["Esc", "Zrušiť hľadanie a vrátiť sa do predchádzajúceho pohľadu"]] }
+  ] },
   { id: "quarantine", title: "Import a karanténa", keywords: ["Panasonic", "import", "vymazanie", "kôš"], blocks: [
     { type: "paragraph", text: "V Nastaveniach → Import a karanténa vyberte zdroj, karanténu, lehoty a najstarší dátum snímania. Lehota presunu sa počíta od prvého záznamu v importe. Hodnota 0 danú kontrolu vypne." },
     { type: "paragraph", text: "Pri štarte môžete skontrolovať fotky bez hodnotenia, štítka, kategórie a označenia, ktoré už majú lehotu presunu za sebou. Kontrola zahŕňa aj staršie položky karantény. Presun a odstránenie sa vykonajú až po potvrdení." },

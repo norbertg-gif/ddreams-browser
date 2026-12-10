@@ -14,6 +14,7 @@ export type View = {
     | "label"
     | "special"
     | "date"
+    | "search"
     | "ai"
     | "color"
     | "quality"
@@ -33,6 +34,7 @@ export type View = {
   dateTo?: string;
   dateSource?: "taken" | "database" | "modified";
   dateNoDate?: boolean;
+  criteria?: import("./bindings/SearchCriteria").SearchCriteria;
   suggestion?: { kind: "category" | "keyword"; labelId: number; path: string };
   /** Photos picked by clicking a pin on the GPS map; Esc or a click on the empty map leaves this view. */
   geoMap?: boolean;

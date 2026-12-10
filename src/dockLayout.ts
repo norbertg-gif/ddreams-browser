@@ -1,5 +1,5 @@
 export const panelTitles = {
-  folders: "Priečinky", calendar: "Kalendár", properties: "Vlastnosti", catalog: "Katalóg", ai: "AI",
+  folders: "Priečinky", calendar: "Kalendár", search: "Hľadanie", properties: "Vlastnosti", catalog: "Katalóg", ai: "AI",
 };
 export type PanelId = keyof typeof panelTitles;
 export type SectionId = `${"catalog" | "ai" | "properties"}.${string}`;
@@ -11,6 +11,7 @@ export type DockLayout = {
   right: DockGroup[];
   sections: Partial<Record<TabId, SectionId[]>>;
   hidden: SectionId[];
+  searchHidden?: boolean;
   collapsed: Record<string, boolean>;
 };
 export type LayoutPreset = { name: string; layout: DockLayout };
@@ -33,7 +34,8 @@ const titles: Partial<Record<SectionId, string>> = {
 export const propertySection = (name: string): SectionId => `properties.group:${name}`;
 export const sectionTitle = (id: SectionId) => titles[id] ?? id.slice("properties.group:".length);
 export const sectionHome = (id: SectionId) => id.split(".", 1)[0] as "catalog" | "ai" | "properties";
-export const isNav = (id: TabId) => id === "folders" || id === "calendar";
+export const isNav = (id: TabId): id is "folders" | "calendar" | "search" =>
+  id === "folders" || id === "calendar" || id === "search";
 const isPanel = (value: unknown): value is PanelId => typeof value === "string" && Object.prototype.hasOwnProperty.call(panelTitles, value);
 const isSection = (value: unknown): value is SectionId => typeof value === "string"
   && (Object.prototype.hasOwnProperty.call(titles, value) || value.startsWith("properties.group:") && value.length > "properties.group:".length);
@@ -49,7 +51,7 @@ const array = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
 
 export function defaultLayout(): DockLayout {
   return {
-    left: [{ id: "g-nav", panels: ["folders", "calendar"], active: "folders", width: 260 }],
+    left: [{ id: "g-nav", panels: ["folders", "calendar", "search"], active: "folders", width: 260 }],
     right: [{ id: "g-props", panels: ["properties", "ai"], active: "properties", width: 320 },
       { id: "g-catalog", panels: ["catalog"], active: "catalog", width: 280 }],
     sections: {
@@ -160,9 +162,14 @@ export function normalizeDockLayout(value: unknown, legacyCollapsed: Record<stri
   for (const panel of ["folders", "calendar"] as const) {
     if (!seenTabs.has(panel)) left.push({ id: uid(), panels: [panel], active: panel, width: 280, collapsed: false });
   }
+  if (!seenTabs.has("search")) {
+    if (left.length) left[0].panels.push("search");
+    else left.push({ id: uid(), panels: ["search"], active: "search", width: 260, collapsed: false });
+  }
   const collapsed = modern ? Object.fromEntries(Object.entries(record(input.collapsed)).filter(([, flag]) =>
     typeof flag === "boolean")) as Record<string, boolean> : legacyCollapsed;
-  return ensureSections({ left, right, sections, hidden, collapsed }, sectionIds);
+  return ensureSections({ left, right, sections, hidden, collapsed,
+    ...(input.searchHidden === true ? { searchHidden: true } : {}) }, sectionIds);
 }
 
 export function hideSection(layout: DockLayout, section: SectionId): DockLayout {

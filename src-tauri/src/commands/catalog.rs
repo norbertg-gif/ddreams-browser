@@ -411,6 +411,7 @@ pub fn get_folder_children(
                 date_to: None,
                 date_source: None,
                 date_no_date: false,
+                criteria: None,
                 file_group: None,
             };
             let page = listing.0.page(&filter)?;
@@ -556,6 +557,49 @@ pub fn get_catalog_values(
     limit: i64,
 ) -> Result<Vec<db::ValueCount>, String> {
     db::values_page(&state.0, &kind, offset, limit, &formats.0).map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+pub fn list_saved_searches(state: State<'_, BackgroundDbState>) -> Result<Vec<db::SavedSearch>, String> {
+    let conn = state.0.lock().map_err(|_| "Katalóg sa nepodarilo zamknúť.")?;
+    db::list_saved_searches(&conn).map_err(|error| error.to_string())
+}
+
+#[tauri::command(async)]
+pub fn save_search(
+    state: State<'_, DatabaseState>,
+    writer: State<'_, CatalogWriterState>,
+    name: String,
+    criteria: db::SearchCriteria,
+) -> Result<db::SavedSearch, String> {
+    if !writer.0.is_writable() {
+        return Err("Katalóg je otvorený iba na čítanie.".into());
+    }
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Zadajte názov hľadania.".into());
+    }
+    let conn = state.0.lock().map_err(|_| "Katalóg sa nepodarilo zamknúť.")?;
+    db::save_search(&conn, name, &criteria).map_err(|error| error.to_string())
+}
+
+#[tauri::command(async)]
+pub fn delete_saved_search(
+    state: State<'_, DatabaseState>,
+    writer: State<'_, CatalogWriterState>,
+    id: i64,
+) -> Result<(), String> {
+    if !writer.0.is_writable() {
+        return Err("Katalóg je otvorený iba na čítanie.".into());
+    }
+    let conn = state.0.lock().map_err(|_| "Katalóg sa nepodarilo zamknúť.")?;
+    db::delete_saved_search(&conn, id).map_err(|error| error.to_string())
+}
+
+#[tauri::command(async)]
+pub fn search_exif_values(state: State<'_, DatabaseState>) -> Result<db::SearchExifValues, String> {
+    let conn = state.0.lock().map_err(|_| "Katalóg sa nepodarilo zamknúť.")?;
+    db::search_exif_values(&conn).map_err(|error| error.to_string())
 }
 
 #[tauri::command(async)]

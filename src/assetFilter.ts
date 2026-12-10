@@ -49,6 +49,7 @@ export function buildAssetFilter(
     dateTo: view.dateTo ?? null,
     dateSource: view.dateSource ?? null,
     dateNoDate: view.dateNoDate ?? false,
+    ...(view.kind === "search" ? { criteria: view.criteria ?? null } : {}),
     query,
     sort,
     descending,

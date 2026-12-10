@@ -2,6 +2,21 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { buildAssetFilter, effectiveViewFilters, readViewSort, sortKeyForView, updateViewSort } from "../src/assetFilter.ts";
 
+test("catalog search forwards criteria together with the text query and regular filters", () => {
+  const criteria = { mode: "any", scope: "folder", folderPath: "F:/Fotky", rules: [
+    { field: "size", op: "gt", value: "50" }, { field: "gps", op: "yes" },
+  ] };
+  const filter = buildAssetFilter({ kind: "search", title: "Hľadanie", criteria }, "hory", "name", false,
+    effectiveViewFilters({ ratingMode: "atLeast", ratingValue: 3, labelFilter: "Výber" }, false), true);
+  assert.equal(filter.kind, "search");
+  assert.deepEqual(filter.criteria, criteria);
+  assert.equal(filter.query, "hory");
+  assert.equal(filter.ratingValue, 3);
+  assert.equal(filter.labelFilter, "Výber");
+  assert.equal(filter.fileGroup, "media");
+  assert.equal(filter.includeChildren, false);
+});
+
 test("asset filters preserve file group, dates and the tagged selection override", () => {
   const view = {kind: "date", title: "Jún", dateSource: "modified", dateFrom: "2025-06-01", dateTo: "2025-06-30"};
   const build = (filters, showOtherFiles) =>

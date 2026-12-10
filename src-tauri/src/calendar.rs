@@ -291,6 +291,7 @@ mod tests {
             date_to: Some(to.into()),
             date_source: Some(source.into()),
             date_no_date: false,
+            criteria: None,
         }
     }
     #[test]

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { launchEditor, useEditors, type Editor } from "./editors";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -9,6 +10,7 @@ import { MAX_AB_PHOTOS, type AbChoice } from "./abSelect";
 import MapView from "./components/MapView";
 import GeoMap, { type GeoMapCamera } from "./components/GeoMap";
 import LeftPanel from "./components/LeftPanel";
+import SearchPanel from "./components/SearchPanel";
 import RightPanel from "./components/RightPanel";
 import IncomingTools from "./components/IncomingTools";
 import BackupReminder from "./components/BackupReminder";
@@ -204,6 +206,16 @@ export default function App() {
     while (index >= 0 && history[index].geoMap) index--;
     if (index >= 0) travel(index);
   }, [navigation]);
+  const { history, historyIndex, travel } = navigation;
+  const leaveSearch = useCallback(() => {
+    let index = historyIndex - 1;
+    while (index >= 0 && history[index].kind === "search") index--;
+    if (index >= 0) {
+      travel(index);
+      setQueryDebounced("");
+    }
+  }, [history, historyIndex, travel]);
+  const searchGroup = [...dockLayout.left, ...dockLayout.right].find(group => group.panels.includes("search"));
   useEffect(() => {
     void invoke<FormatTable>("get_formats")
       .then(setFormats)
@@ -411,6 +423,14 @@ export default function App() {
       window.removeEventListener("keydown", escape);
     };
   }, [historyOpen]);
+  useEffect(() => {
+    if (view.kind !== "search" || viewer || comparison || abSelection || help.helpOpen || settingsOpen || historyOpen) return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) leaveSearch();
+    };
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, [view.kind, viewer, comparison, abSelection, help.helpOpen, settingsOpen, historyOpen, leaveSearch]);
   const ai = useAi({ setToast, assetFilter, navigation, series, aiSettings });
   const { findSimilar } = ai;
   useKeyboardShortcuts({
@@ -482,6 +502,22 @@ export default function App() {
             window.setTimeout(() => setToast(""), 3000);
           }}
         />
+        {createPortal(<SearchPanel
+          active={!viewer && !dockLayout.searchHidden && !searchGroup?.collapsed && searchGroup?.active === "search"}
+          folderPath={view.kind === "folder" ? view.folderPath : undefined}
+          readonly={!!appInfo?.readonly}
+          labels={availableLabels}
+          refreshToken={refreshTick}
+          onSearch={(criteria, savedName) => {
+            const count = criteria.rules.length;
+            const unit = count === 1 ? "kritérium" : count >= 2 && count <= 4 ? "kritériá" : "kritérií";
+            setCenterMode("grid");
+            navigate({ kind: "search", criteria, title: savedName ?? `Hľadanie: ${count} ${unit}` });
+            setFilters(filters);
+            setQuery(query);
+            setQueryDebounced(query);
+          }}
+        />, dockHosts.search)}
         <DockSections
           hosts={dockHosts}
           setLayout={setDockLayout}
@@ -596,6 +632,9 @@ export default function App() {
             listing={listing}
             ai={ai}
           />
+          {view.kind === "search" && <div className="selection-bar">
+            <button type="button" onClick={leaveSearch}>× Zrušiť hľadanie</button>
+          </div>}
           {view.suggestion && (
             <div className="selection-bar ai-review-actions">
               <strong>Priradiť do {view.suggestion.path}:</strong>

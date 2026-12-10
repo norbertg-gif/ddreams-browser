@@ -40,7 +40,14 @@ pub fn migrate_catalog(connection: &mut Connection) -> Result<(), String> {
             loser_asset_id INTEGER NOT NULL,
             created_at INTEGER NOT NULL
          );
-         CREATE INDEX IF NOT EXISTS idx_ab_choices_session ON ab_choices(session);",
+         CREATE INDEX IF NOT EXISTS idx_ab_choices_session ON ab_choices(session);
+         CREATE TABLE IF NOT EXISTS ddreams_saved_searches(
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            criteria TEXT NOT NULL,
+            created TEXT NOT NULL,
+            updated TEXT NOT NULL
+         );",
     ).map_err(|e| e.to_string())?;
     seed_legacy_id_limits(&transaction)?;
     transaction.execute_batch("CREATE INDEX IF NOT EXISTS folders_norm_path ON folders(lower(rtrim(replace(path,'/','\\'),'\\'))); CREATE INDEX IF NOT EXISTS idx_assets_folder_listed ON assets(folder_id,is_listed); CREATE TABLE IF NOT EXISTS asset_color_overrides(asset_id INTEGER NOT NULL,color TEXT NOT NULL,state INTEGER NOT NULL CHECK(state IN (0,1)),PRIMARY KEY(asset_id,color)); CREATE TABLE IF NOT EXISTS ai_suggestion_rejections(asset_id INTEGER NOT NULL,kind TEXT NOT NULL,label_id INTEGER NOT NULL,PRIMARY KEY(asset_id,kind,label_id)); CREATE TABLE IF NOT EXISTS ddreams_folder_rules(path TEXT PRIMARY KEY COLLATE NOCASE,mode TEXT NOT NULL CHECK(mode IN ('include','exclude')),created TEXT NOT NULL);").map_err(|e|e.to_string())?;

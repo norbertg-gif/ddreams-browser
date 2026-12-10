@@ -50,6 +50,7 @@ export function useDockHosts() {
     return {
       folders: host("dock-host dock-host-folders"),
       calendar: host("dock-host dock-host-calendar"),
+      search: host("dock-host dock-host-search"),
       chrome: {
         propertiesTop: host("dock-chrome"), propertiesBottom: host("dock-chrome"),
         catalogIntro: host("dock-chrome"),
@@ -279,7 +280,6 @@ function lowerHalf({ event, target }: DropInput) {
   return event.clientY >= box.top + box.height / 2;
 }
 
-const isNavTab = (tab: TabId): tab is "folders" | "calendar" => isNav(tab);
 type SideProps = {
   side: DockSideName; layout: DockLayout; setLayout: SetLayout; hosts: Hosts; hideNav: boolean;
   dragging: DockDrag | null; controls: DragControls; sectionPresence: SectionPresence;
@@ -306,7 +306,9 @@ export function DockSide({ side, layout, setLayout, hosts, hideNav, dragging, co
     {...newColumn(side === "left" ? groups[0]?.id : undefined)}/>;
 
   const body = groups.map((group, index) => {
-    const visible = group.panels.filter(tab => isNav(tab) ? !hideNav : hasSections(tab));
+    const visible = group.panels.filter(tab => isNav(tab)
+      ? !hideNav && (tab !== "search" || !layout.searchHidden)
+      : hasSections(tab));
     if (!visible.length) return null;
     const active = visible.includes(group.active) ? group.active : visible[0];
     const tabDrop = target({ kind: "tab", group: group.id });
@@ -327,9 +329,9 @@ export function DockSide({ side, layout, setLayout, hosts, hideNav, dragging, co
           <span className="dock-expand">{side === "left" ? "›" : "‹"}</span>
           {visible.map(tab => <span key={tab} className="dock-vertical-title">{tabTitle(layout, tab)}</span>)}
         </button>
-        : <div className="dock-tabs">
+        : <div className={visible.includes("search") ? "dock-tabs criteria-dock-tabs" : "dock-tabs"}>
           {visible.map(tab => <button key={tab} className={tab === active ? "active" : ""} draggable
-            title="Ťahaním presunieš panel, pravým klikom otvoríš ponuku"
+            title={`${tabTitle(layout, tab)} · Ťahaním presunieš panel, pravým klikom otvoríš ponuku`}
             onClick={() => patch(group.id, { active: tab })}
             onDragStart={event => startDrag(event, { kind: "tab", id: tab }, controls)} onDragEnd={controls.end}
             onContextMenu={event => { event.preventDefault(); setMenu({ x: event.clientX, y: event.clientY, tab, group: group.id }); }}
@@ -342,8 +344,8 @@ export function DockSide({ side, layout, setLayout, hosts, hideNav, dragging, co
           <button className="dock-collapse" title="Zbaliť panel" onClick={() => patch(group.id, { collapsed: true })}>{side === "left" ? "‹" : "›"}</button>
         </div>}
       {group.panels.map(tab => {
-        const hidden = group.collapsed || tab !== active;
-        if (isNavTab(tab)) return <Host key={tab} node={hosts[tab]} hidden={hidden} className="dock-slot"/>;
+        const hidden = group.collapsed || tab !== active || !visible.includes(tab);
+        if (isNav(tab)) return <Host key={tab} node={hosts[tab]} hidden={hidden} className="dock-slot"/>;
         const sections = layout.sections[tab] ?? [];
         const pinned = tab === "catalog" && sections[0] === "catalog.edit" || tab === "ai" && sections[0] === "ai.incoming";
         const render = (id: SectionId, fixed = false) => <Host key={id} node={hosts.section(id)}
@@ -382,6 +384,10 @@ export function DockSide({ side, layout, setLayout, hosts, hideNav, dragging, co
           Ako záložka k: {group.panels.map(tab => tabTitle(layout, tab)).join(", ")}
         </button>)}
       <hr/><button onClick={() => { patch(menu.group, { collapsed: true }); setMenu(null); }}>Zbaliť panel</button>
+      {menu.tab === "search" && <button onClick={() => {
+        setLayout(current => ({ ...current, searchHidden: true }));
+        setMenu(null);
+      }}>Skryť Hľadanie</button>}
       <button onClick={() => { reset(); setMenu(null); }}>Obnoviť pôvodné rozloženie</button>
     </div>, document.body)}
   </>;
@@ -432,6 +438,14 @@ export function DockLayoutMenu({ layout, setLayout }: { layout: DockLayout; setL
       </div>)}
       {!!layout.hidden.length && <><hr/><small>Skryté sekcie</small>{layout.hidden.map(id =>
         <button key={id} onClick={() => { setLayout(current => showSection(current, id)); close(); }}>Zobraziť · {sectionTitle(id)}</button>)}</>}
+      {layout.searchHidden && <button onClick={() => {
+        setLayout(current => {
+          const group = [...current.left, ...current.right].find(item => item.panels.includes("search"));
+          const next = { ...current, searchHidden: false };
+          return group ? patchGroup(next, group.id, { active: "search", collapsed: false }) : next;
+        });
+        close();
+      }}>Zobraziť · Hľadanie</button>}
       <hr/><button onClick={() => {
         setLayout(current => ensureSections(defaultLayout(), knownSections(current)));
         close();

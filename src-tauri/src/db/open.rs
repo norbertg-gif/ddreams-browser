@@ -25,6 +25,7 @@ pub fn open_catalog(path: &Path, readonly: bool) -> rusqlite::Result<Connection>
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "cache_size", -32000)?;
     conn.pragma_update(None, "mmap_size", 268435456)?;
+    super::register_search_functions(&conn)?;
     Ok(conn)
 }
 
@@ -55,5 +56,6 @@ pub fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
     conn.pragma_update(None, "mmap_size", 268435456)?;
     conn.pragma_update(None, "query_only", "ON")?;
     conn.busy_timeout(std::time::Duration::from_secs(4))?;
+    super::register_search_functions(&conn)?;
     Ok(conn)
 }
