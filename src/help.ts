@@ -50,8 +50,8 @@ export const helpTopics: HelpTopic[] = [
   ] },
   { id: "ab-select", title: "A/B výber", keywords: ["porovnanie", "výber fotiek", "karanténa"], blocks: [
     { type: "paragraph", text: "V mriežke vyberte 2 až 500 položiek a stlačte B alebo použite A/B výber vybraných v kontextovej ponuke. Preskočia sa chýbajúce fotky, fotky z odpojených zdrojov, položky už v karanténe a iné súbory. V Nastaveniach musí byť zvolený priečinok karantény." },
-    { type: "paragraph", text: "Zadajte počet fotiek, ktoré majú zostať, alebo pole nechajte prázdne. V každej dvojici kliknite na lepšiu fotku, použite tlačidlo Táto alebo šípky ←/→. Koliesko a +/− približujú obe fotky naraz. Zväčšené fotky posuniete ťahaním. Ozubené koliesko mení údaje pod fotkami a Backspace vráti posledný krok." },
-    { type: "paragraph", text: "Po každom kole pribudne jedna fotka medzi vybraté. V súhrne tlačidlo Potvrdiť uloží rozhodnutia do katalógu a presunie ostatné fotky do karantény vrátane chránených. Pri kolízii názvu sa položka preskočí. Zrušiť alebo Esc zahodí rozpracovaný výber." }
+    { type: "paragraph", text: "Zadajte počet fotiek, ktoré majú zostať, alebo pole nechajte prázdne. V každej dvojici kliknite na lepšiu fotku, použite tlačidlo Táto alebo šípky ←/→. Ak sú obe rovnako dobré, kliknite na Obe alebo stlačte ↓ a fotky budú v tomto kole pokračovať spolu. Koliesko a +/− približujú obe fotky naraz. Zväčšené fotky posuniete ťahaním. Ozubené koliesko mení údaje pod fotkami a Backspace vráti posledný krok." },
+    { type: "paragraph", text: "Po každom kole pribudne medzi vybraté víťazná fotka alebo celá víťazná skupina, aj keď tým prekročí zadaný počet. V súhrne tlačidlo Potvrdiť uloží rozhodnutia do katalógu a presunie ostatné fotky do karantény vrátane chránených. Pri kolízii názvu sa položka preskočí. Zrušiť alebo Esc zahodí rozpracovaný výber." }
   ] },
   { id: "filters", title: "Hľadanie, filtre a radenie", keywords: ["vyhľadávanie", "triedenie", "typ", "hodnotenie"], blocks: [
     { type: "paragraph", text: "Pole Filtrovať v zobrazení… zužuje aktuálne zobrazenie podľa názvu a textových údajov. Výber typu nad mriežkou ponúka Všetko, Fotografie, RAW a Video." },

@@ -49,6 +49,15 @@ pub fn migrate_catalog(connection: &mut Connection) -> Result<(), String> {
             updated TEXT NOT NULL
          );",
     ).map_err(|e| e.to_string())?;
+    let has_ab_tie: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ab_choices') WHERE name='tie')",
+        [],
+        |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !has_ab_tie {
+        transaction.execute("ALTER TABLE ab_choices ADD COLUMN tie INTEGER NOT NULL DEFAULT 0", [])
+            .map_err(|e| e.to_string())?;
+    }
     seed_legacy_id_limits(&transaction)?;
     transaction.execute_batch("CREATE INDEX IF NOT EXISTS folders_norm_path ON folders(lower(rtrim(replace(path,'/','\\'),'\\'))); CREATE INDEX IF NOT EXISTS idx_assets_folder_listed ON assets(folder_id,is_listed); CREATE TABLE IF NOT EXISTS asset_color_overrides(asset_id INTEGER NOT NULL,color TEXT NOT NULL,state INTEGER NOT NULL CHECK(state IN (0,1)),PRIMARY KEY(asset_id,color)); CREATE TABLE IF NOT EXISTS ai_suggestion_rejections(asset_id INTEGER NOT NULL,kind TEXT NOT NULL,label_id INTEGER NOT NULL,PRIMARY KEY(asset_id,kind,label_id)); CREATE TABLE IF NOT EXISTS ddreams_folder_rules(path TEXT PRIMARY KEY COLLATE NOCASE,mode TEXT NOT NULL CHECK(mode IN ('include','exclude')),created TEXT NOT NULL);").map_err(|e|e.to_string())?;
     if !crate::incoming::has_deletion_column(&transaction).map_err(|e| e.to_string())? {
@@ -133,7 +142,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_adds_ab_choices_to_version_one_catalog() {
+    fn ab_select_persists_choices_after_catalog_migration() {
         use crate::ab_select::{insert_choices, Choice};
 
         let mut connection = fixture();
@@ -142,18 +151,47 @@ mod tests {
              INSERT INTO ddreams_meta VALUES('schema_version','1');",
         ).unwrap();
         migrate_catalog(&mut connection).unwrap();
-        let choices = [Choice { winner: 31, loser: 12 }, Choice { winner: 42, loser: 31 }];
+        let choices: Vec<Choice> = serde_json::from_str(
+            r#"[{"winner":31,"loser":12},{"winner":42,"loser":31,"tie":true}]"#,
+        ).unwrap();
         insert_choices(&mut connection, "session", &choices, 100).unwrap();
         insert_choices(&mut connection, "session", &choices, 101).unwrap();
         let mut stmt = connection
-            .prepare("SELECT session,winner_asset_id,loser_asset_id,created_at FROM ab_choices ORDER BY id")
+            .prepare("SELECT session,winner_asset_id,loser_asset_id,created_at,tie FROM ab_choices ORDER BY id")
             .unwrap();
         let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)))
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?))
+            })
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        assert_eq!(rows, vec![("session".into(), 31, 12, 101), ("session".into(), 42, 31, 101)]);
+        assert_eq!(rows, vec![(String::from("session"), 31, 12, 101, 0), (String::from("session"), 42, 31, 101, 1)]);
+    }
+
+    #[test]
+    fn migration_adds_ab_tie_to_existing_choices_idempotently() {
+        let mut connection = fixture();
+        connection.execute_batch(
+            "CREATE TABLE ab_choices(
+                id INTEGER PRIMARY KEY,
+                session TEXT NOT NULL,
+                winner_asset_id INTEGER NOT NULL,
+                loser_asset_id INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+             );
+             INSERT INTO ab_choices VALUES(1,'old session',31,12,100);",
+        ).unwrap();
+
+        migrate_catalog(&mut connection).unwrap();
+        migrate_catalog(&mut connection).unwrap();
+
+        let row: (String, i64, i64, i64, i64) = connection.query_row(
+            "SELECT session,winner_asset_id,loser_asset_id,created_at,tie FROM ab_choices WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        ).unwrap();
+        assert_eq!(row, ("old session".into(), 31, 12, 100, 0));
     }
 
     #[test]

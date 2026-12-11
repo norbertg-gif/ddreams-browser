@@ -134,12 +134,16 @@ export default function AbSelectView({
     };
   }, [left, right, phase]);
 
-  const pick = (side: number) => {
+  const pick = (side: number | "tie") => {
     if (phase !== "compare" || !state.pair) return;
     // An accidental double click must not silently decide the next, unseen pair too.
     const now = performance.now();
     if (now - lastPick.current < 250) return;
     lastPick.current = now;
+    if (side === "tie") {
+      setLog([...log, { tie: state.pair }]);
+      return;
+    }
     const [winner, loser] = side === 0 ? state.pair : [state.pair[1], state.pair[0]];
     activeSide.current = side;
     setLog([...log, { winner, loser }]);
@@ -177,8 +181,8 @@ export default function AbSelectView({
         if (phase === "start" || saving || event.ctrlKey || event.altKey || event.metaKey) return;
         if (key === "Backspace") {
           if (!event.repeat && (log.length || finished)) undo();
-        } else if (phase === "compare" && (key === "ArrowLeft" || key === "ArrowRight")) {
-          if (!event.repeat) pick(key === "ArrowLeft" ? 0 : 1);
+        } else if (phase === "compare" && ["ArrowLeft", "ArrowRight", "ArrowDown"].includes(key)) {
+          if (!event.repeat) pick(key === "ArrowDown" ? "tie" : key === "ArrowLeft" ? 0 : 1);
         } else if (phase === "compare" && ["+", "=", "-", "−"].includes(key)) {
           panes.current[activeSide.current]?.zoom(key === "+" || key === "=" ? 1.2 : 1 / 1.2);
         } else return;
@@ -198,7 +202,11 @@ export default function AbSelectView({
     try {
       await onConfirm(
         session,
-        log.filter((entry) => entry !== "next round"),
+        log
+          .filter((entry) => entry !== "next round")
+          .map((entry): AbChoice =>
+            "tie" in entry ? { winner: entry.tie[0], loser: entry.tie[1], tie: true } : entry,
+          ),
         state.rest,
         onClose,
       );
@@ -352,6 +360,7 @@ export default function AbSelectView({
                 onPick={() => pick(side)}
                 captionExtra={
                   <>
+                    {side === 0 && state.tiedCount > 0 && <span>+{state.tiedCount} v remíze</span>}
                     {fields
                       .filter(([field]) => infoFields.includes(field))
                       .map(([field, label]) => {
@@ -378,6 +387,21 @@ export default function AbSelectView({
               />
             );
           })}
+        </div>
+      )}
+      {phase === "compare" && (
+        <div className="ab-actions">
+          <button
+            type="button"
+            aria-keyshortcuts="ArrowDown"
+            title="Obe sú rovnako dobré (↓)"
+            onClick={() => pick("tie")}
+            onKeyDown={(event) => {
+              if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
+            }}
+          >
+            Obe
+          </button>
         </div>
       )}
       {phase === "between" && (

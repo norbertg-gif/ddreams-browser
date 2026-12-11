@@ -1,9 +1,11 @@
 export const MAX_AB_PHOTOS = 500;
 
-export type AbChoice = { winner: number; loser: number };
-export type AbEntry = AbChoice | "next round";
+type AbWin = { winner: number; loser: number };
+export type AbChoice = AbWin & { tie?: true };
+export type AbEntry = AbWin | { tie: readonly [number, number] } | "next round";
 export type AbState = {
   pair: readonly [number, number] | null;
+  tiedCount: number;
   round: number;
   comparison: number;
   total: number;
@@ -15,24 +17,25 @@ export type AbState = {
 export function replayAbSelection(ids: readonly number[], target: number | null, log: readonly AbEntry[]): AbState {
   const selected: number[] = [];
   const remaining = new Set(ids);
-  const beatenBy = new Map<number, number>();
+  const beatenBy = new Map<number, readonly number[]>();
   let cursor = 0;
   let round = 1;
   let total = 0;
 
   while (remaining.size) {
     const candidates = [...remaining].filter((id) => {
-      const winner = beatenBy.get(id);
-      return winner === undefined || !remaining.has(winner);
+      return !beatenBy.get(id)?.some((winner) => remaining.has(winner));
     });
     total = candidates.length - 1;
-    let champion = candidates[0];
+    let group = [candidates[0]];
     for (let i = 1; i < candidates.length; i++) {
+      const champion = group[0];
       const challenger = candidates[i];
       const entry = log[cursor];
       if (!entry || entry === "next round") {
         return {
           pair: [champion, challenger],
+          tiedCount: group.length - 1,
           round,
           comparison: i,
           total,
@@ -41,23 +44,49 @@ export function replayAbSelection(ids: readonly number[], target: number | null,
           phase: "compare",
         };
       }
-      const { winner, loser } = entry;
-      if (!((winner === champion && loser === challenger) || (winner === challenger && loser === champion))) {
+      const [first, second] = "tie" in entry ? entry.tie : [entry.winner, entry.loser];
+      if (!((first === champion && second === challenger) || (first === challenger && second === champion))) {
         throw new Error("Rozhodnutie nepatrí k aktuálnej dvojici.");
       }
-      beatenBy.set(loser, winner);
-      champion = winner;
+      if ("tie" in entry) {
+        group.push(challenger);
+      } else if (entry.winner === champion) {
+        // Earlier defeats by the champion also belong to its group as it grows this round.
+        beatenBy.set(challenger, group);
+      } else {
+        const winner = [challenger];
+        for (const id of group) beatenBy.set(id, winner);
+        group = winner;
+      }
       cursor++;
     }
 
-    selected.push(champion);
-    remaining.delete(champion);
-    if (selected.length === target || !remaining.size) break;
+    selected.push(...group);
+    for (const id of group) remaining.delete(id);
+    if ((target !== null && selected.length >= target) || !remaining.size) break;
     if (log[cursor] !== "next round") {
-      return { pair: null, round, comparison: total, total, selected, rest: [...remaining], phase: "between" };
+      return {
+        pair: null,
+        tiedCount: 0,
+        round,
+        comparison: total,
+        total,
+        selected,
+        rest: [...remaining],
+        phase: "between",
+      };
     }
     cursor++;
     round++;
   }
-  return { pair: null, round, comparison: total, total, selected, rest: [...remaining], phase: "summary" };
+  return {
+    pair: null,
+    tiedCount: 0,
+    round,
+    comparison: total,
+    total,
+    selected,
+    rest: [...remaining],
+    phase: "summary",
+  };
 }

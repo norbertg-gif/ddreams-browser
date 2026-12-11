@@ -11,6 +11,8 @@ use tauri::State;
 pub(crate) struct Choice {
     pub(crate) winner: i64,
     pub(crate) loser: i64,
+    #[serde(default)]
+    tie: bool,
 }
 
 #[tauri::command(async)]
@@ -44,10 +46,10 @@ pub(crate) fn insert_choices(
     tx.execute("DELETE FROM ab_choices WHERE session=?1", [session])?;
     {
         let mut insert = tx.prepare(
-            "INSERT INTO ab_choices(session,winner_asset_id,loser_asset_id,created_at) VALUES(?1,?2,?3,?4)",
+            "INSERT INTO ab_choices(session,winner_asset_id,loser_asset_id,created_at,tie) VALUES(?1,?2,?3,?4,?5)",
         )?;
         for pair in pairs {
-            insert.execute((session, pair.winner, pair.loser, timestamp))?;
+            insert.execute((session, pair.winner, pair.loser, timestamp, pair.tie))?;
         }
     }
     tx.commit()
