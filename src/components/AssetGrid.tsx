@@ -20,6 +20,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { createPortal } from "react-dom";
 import type { Asset, AssetQuality, CatalogAssetMetadata, FormatTable, Page, View, ViewFilters } from "../types";
 import { EXIF_THUMBNAIL_FIELDS, formatKilobytes, formatSlovakDate, type ThumbnailInfoConfig } from "../thumbnailInfo";
+import { ASSET_DRAG_TYPE, GRID_DRAG_TYPE, dispatchGridDrop } from "../hooks/useFileOperations";
 
 const PAGE_SIZE = 120;
 export const QUALITY_FLAG_TEXT: Record<string, string> = { blur: "Neostrá", over: "Prepálená", under: "Tmavá" };
@@ -177,6 +178,7 @@ export default function AssetGrid({
   }, []);
   const editors = useEditors();
   const cache = useRef(new Map<number, Asset>());
+  const cachedFolderIds = () => new Set(Array.from(cache.current.values()).filter((item) => item.isDirectory).map((item) => item.id));
   const valuePatches = useRef(new Map<number, AssetValuePatch>());
   const [, setValuesVersion] = useState(0);
   const storePage = useCallback((items: Asset[], offset: number) => {
@@ -942,6 +944,7 @@ export default function AssetGrid({
                     focused={focusIndex === null ? asset.id === primaryId : index === focusIndex}
                     cut={cutIds.includes(asset.id)}
                     selectedIds={selectedIds}
+                    cachedFolderIds={cachedFolderIds}
                     shiftDown={shiftDown}
                     dismissTilePopup={dismissTilePopup}
                     overlayMode={overlayMode}
@@ -1007,6 +1010,7 @@ function AssetTile({
   hasGps,
   hoverMode,
   selectedIds,
+  cachedFolderIds,
   shiftDown,
   dismissTilePopup,
   formats,
@@ -1042,6 +1046,7 @@ function AssetTile({
   focused: boolean;
   cut: boolean;
   selectedIds: ReadonlySet<number>;
+  cachedFolderIds: () => Set<number>;
   shiftDown: boolean;
   dismissTilePopup: { current: (() => void) | null };
   onClick: (event: MouseEvent<HTMLDivElement>) => void;
@@ -1230,20 +1235,25 @@ function AssetTile({
       ? null
       : Math.max(0, Math.ceil((asset.quarantinedAt + quarantineDeleteDays * 86400 - Date.now() / 1000) / 86400));
   const actionIds = () => (selected && selectedIds.size ? [...selectedIds] : [asset.id]);
+  const [dropTarget, setDropTarget] = useState(false);
   return (
     <div
       ref={tileRef}
-      draggable={!asset.isDirectory}
+      draggable={!asset.isDirectory || !!asset.path}
       onDragStart={(e) => {
-        if (asset.isDirectory) {
-          e.preventDefault();
-          return;
-        }
         const ids = actionIds();
-        e.dataTransfer.setData("application/x-ddreams-asset-ids", JSON.stringify(ids));
+        const folderIds = cachedFolderIds();
+        if (asset.isDirectory) folderIds.add(asset.id);
+        const files = ids.filter((id) => !folderIds.has(id));
+        e.dataTransfer.setData(ASSET_DRAG_TYPE, JSON.stringify(files));
+        e.dataTransfer.setData(GRID_DRAG_TYPE, JSON.stringify(ids));
         e.dataTransfer.effectAllowed = "copyMove";
         const count = ids.length,
-          noun = count === 1 ? "súbor" : count <= 4 ? "súbory" : "súborov",
+          noun = files.length === count
+            ? count === 1 ? "súbor" : count <= 4 ? "súbory" : "súborov"
+            : files.length === 0
+              ? count === 1 ? "priečinok" : count <= 4 ? "priečinky" : "priečinkov"
+              : count <= 4 ? "položky" : "položiek",
           dragImage = document.createElement("div");
         dragImage.textContent = `${count} ${noun}`;
         Object.assign(dragImage.style, {
@@ -1264,7 +1274,21 @@ function AssetTile({
         e.dataTransfer.setDragImage(dragImage, -14, -14);
         window.setTimeout(() => dragImage.remove(), 0);
       }}
-      className={`asset-tile overlay-${overlayMode} ${selected ? "selected" : ""} ${primary ? "primary" : ""} ${focused ? "focused" : ""} ${cut ? "cut-pending" : ""} ${rejected ? "rejected" : ""} ${groupNumber != null ? `duplicate-group-${groupNumber % 2}` : ""}`}
+      onDragOver={asset.isDirectory && asset.path ? (e) => {
+        if (!e.dataTransfer.types.includes(ASSET_DRAG_TYPE)) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = e.ctrlKey ? "copy" : "move";
+        setDropTarget(true);
+      } : undefined}
+      onDragLeave={asset.isDirectory ? (e) => {
+        if (e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget)) return;
+        setDropTarget(false);
+      } : undefined}
+      onDrop={asset.isDirectory && asset.path ? (e) => {
+        setDropTarget(false);
+        dispatchGridDrop(e, asset.path!);
+      } : undefined}
+      className={`asset-tile overlay-${overlayMode} ${dropTarget ? "drop-target" : ""} ${selected ? "selected" : ""} ${primary ? "primary" : ""} ${focused ? "focused" : ""} ${cut ? "cut-pending" : ""} ${rejected ? "rejected" : ""} ${groupNumber != null ? `duplicate-group-${groupNumber % 2}` : ""}`}
       onContextMenu={(e) => {
         openMenu(e);
         onContextMenu();

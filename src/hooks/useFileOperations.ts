@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useRef, useState, type Dispatch, type DragEvent, type SetStateAction } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { FOLDER_RULES_EVENT, type FolderRuleMode } from "../folderRules";
@@ -8,6 +8,36 @@ import type { useGridSelectionState } from "./useAssetValues";
 import type { useViewer, useViewerAssets } from "./useViewer";
 
 export type DeleteInfo = import("../bindings/DeleteInfo").DeleteInfo;
+type ConflictPolicy = import("../bindings/ConflictPolicy").ConflictPolicy;
+type FileConflictDetails = import("../bindings/FileConflictDetails").FileConflictDetails;
+type FileOperationResult = import("../bindings/FileOperationResult").FileOperationResult;
+
+type PendingTransfer = {
+  ids: number[];
+  mode: "move" | "copy";
+  path: string;
+  folderPaths: string[];
+};
+type GridDrop = { ids: number[]; path: string; copy: boolean };
+export const ASSET_DRAG_TYPE = "application/x-ddreams-asset-ids";
+export const GRID_DRAG_TYPE = "application/x-ddreams-grid-ids";
+const GRID_DROP_EVENT = "ddreams-grid-drop";
+
+export function dispatchGridDrop(event: DragEvent<HTMLElement>, path: string) {
+  if (!event.dataTransfer.types.includes(ASSET_DRAG_TYPE)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const raw = event.dataTransfer.getData(GRID_DRAG_TYPE) || event.dataTransfer.getData(ASSET_DRAG_TYPE);
+  let ids: unknown;
+  try {
+    ids = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  if (Array.isArray(ids) && ids.length && ids.every(Number.isSafeInteger)) {
+    window.dispatchEvent(new CustomEvent<GridDrop>(GRID_DROP_EVENT, { detail: { ids, path, copy: event.ctrlKey } }));
+  }
+}
 
 type ExclusionImpact = import("../bindings/ExclusionImpact").ExclusionImpact;
 type RemoveCatalogInfo = import("../bindings/RemoveCatalogInfo").RemoveCatalogInfo;
@@ -66,18 +96,8 @@ export function useFileOperations({
   const [nameOp, setNameOp] = useState<
     { kind: "rename"; assetId: number; name: string; extension: string } | { kind: "folder"; parentPath: string } | null
   >(null);
-  const [fileConflict, setFileConflict] = useState<{
-    ids: number[];
-    mode: "move" | "copy";
-    path: string;
-    count: number;
-  } | null>(null);
-  const [moveWarning, setMoveWarning] = useState<{
-    ids: number[];
-    path: string;
-    conflict: import("../bindings/ConflictPolicy").ConflictPolicy;
-    count: number;
-  } | null>(null);
+  const [fileConflict, setFileConflict] = useState<(PendingTransfer & FileConflictDetails) | null>(null);
+  const [moveWarning, setMoveWarning] = useState<(PendingTransfer & { conflict: ConflictPolicy; count: number }) | null>(null);
   const [cutIds, setCutIds] = useState<number[]>([]);
   const [fileClipboard, setFileClipboard] = useState<{ ids: number[]; mode: "move" | "copy" } | null>(null);
   const [folderClipboard, setFolderClipboard] = useState<{ path: string; mode: "move" | "copy" } | null>(null);
@@ -140,57 +160,74 @@ export function useFileOperations({
     [appInfo, primaryAsset],
   );
   const runFileOperation = useCallback(
-    async (
-      ids: number[],
-      mode: "move" | "copy",
-      path: string,
-      conflict: import("../bindings/ConflictPolicy").ConflictPolicy,
-      confirmed = false,
-    ) => {
+    async (pending: PendingTransfer, conflict: ConflictPolicy, confirmed = false) => {
+      const { ids, mode, path, folderPaths } = pending;
       try {
         if (mode === "move" && !confirmed) {
-          const count = await invoke<number>("get_uncategorized_photos_for_move", {
-            assetIds: ids,
-            targetFolderPath: path,
-            conflict,
-          });
-          if (count) {
+          const count = ids.length
+            ? await invoke<number>("get_uncategorized_photos_for_move", { assetIds: ids, targetFolderPath: path, conflict })
+            : 0;
+          if (count || folderPaths.length) {
             setFileConflict(null);
-            setMoveWarning({ ids, path, conflict, count });
+            setMoveWarning({ ...pending, conflict, count });
             return;
           }
         }
-        const result = await invoke<import("../bindings/FileOperationResult").FileOperationResult>(
-          mode === "move" ? "move_files" : "copy_files",
-          {
-            assetIds: ids,
-            targetFolderPath: path,
-            conflict,
-          },
-        );
+        const result = ids.length
+          ? await invoke<FileOperationResult>(mode === "move" ? "move_files" : "copy_files", {
+              assetIds: ids,
+              targetFolderPath: path,
+              conflict,
+            })
+          : null;
         setFileConflict(null);
-        setOperationProgress("");
-        setToast(result.summary);
-        setCutIds([]);
-        if (mode === "move") {
-          setFileClipboard(null);
-          if (result.changedCount > 0) closeIfCompared(result.affectedIds ?? []);
-        }
-        if (result.changedCount > 0)
-          refreshAfterWrite(true, result.affectedFolderPaths ?? [view.folderPath, path].filter(Boolean));
-        if (
-          mode === "move" &&
-          result.changedCount > 0 &&
-          view.kind === "folder" &&
-          path.toLowerCase() !== (view.folderPath ?? "").toLowerCase()
-        ) {
-          setSelectedIds((prev) => new Set([...prev].filter((id) => !ids.includes(id))));
-          if (primaryId != null && ids.includes(primaryId)) {
-            setPrimaryId(null);
-            setPrimaryAsset(null);
+        const affectedPaths = new Set<string>();
+        if (result) {
+          setCutIds([]);
+          if (mode === "move") {
+            setFileClipboard(null);
+            if (result.changedCount > 0) closeIfCompared(result.affectedIds ?? []);
+          }
+          if (result.changedCount > 0) {
+            for (const affected of result.affectedFolderPaths ?? [view.folderPath ?? "", path])
+              if (affected) affectedPaths.add(affected);
+            if (mode === "move" && view.kind === "folder" && path.toLowerCase() !== (view.folderPath ?? "").toLowerCase()) {
+              setSelectedIds((prev) => new Set([...prev].filter((id) => !ids.includes(id))));
+              if (primaryId != null && ids.includes(primaryId)) {
+                setPrimaryId(null);
+                setPrimaryAsset(null);
+              }
+            }
           }
         }
-        window.setTimeout(() => setToast(""), result.changedCount ? 6000 : 2400);
+        const folderErrors: string[] = [];
+        let foldersDone = 0;
+        for (const oldPath of folderPaths) {
+          try {
+            const folder = await invoke<FileOperationResult>(mode === "move" ? "move_folder" : "copy_folder", {
+              path: oldPath,
+              target: path,
+              dragDrop: true,
+            });
+            foldersDone++;
+            for (const affected of folder.affectedFolderPaths ?? [oldPath, path]) affectedPaths.add(affected);
+            const newPath = folder.affectedFolderPaths?.[1];
+            if (mode === "move" && newPath) {
+              window.dispatchEvent(new CustomEvent("ddreams-folder-path-changed", { detail: { oldPath, newPath } }));
+            }
+          } catch (error) {
+            const name = oldPath.split(/[\\/]/).filter(Boolean).pop() ?? oldPath;
+            folderErrors.push(`„${name}“: ${String(error)}`);
+          }
+        }
+        if (affectedPaths.size) refreshAfterWrite(true, [...affectedPaths]);
+        const summary = [
+          result?.summary,
+          folderPaths.length ? `${mode === "move" ? "Presunuté" : "Skopírované"} priečinky: ${foldersDone}` : "",
+          folderErrors.length ? `Preskočené priečinky (${folderErrors.length}): ${folderErrors.join(" · ")}` : "",
+        ].filter(Boolean).join(" · ");
+        setToast(summary);
+        window.setTimeout(() => setToast((current) => current === summary ? "" : current), affectedPaths.size || folderErrors.length ? 6000 : 2400);
       } catch (error) {
         setOperationProgress("");
         setToast(String(error));
@@ -201,24 +238,30 @@ export function useFileOperations({
     },
     [refreshAfterWrite, view, primaryId, closeIfCompared],
   );
+  const prepareTransfer = useCallback(
+    async (pending: PendingTransfer) => {
+      const details = pending.ids.length
+        ? await invoke<FileConflictDetails>("get_file_operation_conflict_details", {
+            assetIds: pending.ids,
+            targetFolderPath: pending.path,
+          })
+        : null;
+      if (details?.count) setFileConflict({ ...pending, ...details });
+      else void runFileOperation(pending, "cancel");
+    },
+    [runFileOperation],
+  );
   const chooseOperationTarget = useCallback(
     async (path: string) => {
       if (!fileOp) return;
+      setFileOp(null);
       try {
-        const count = await invoke<number>("get_file_operation_conflicts", {
-          assetIds: fileOp.ids,
-          targetFolderPath: path,
-        });
-        const pending = { ...fileOp, path, count };
-        setFileOp(null);
-        if (count) setFileConflict(pending);
-        else void runFileOperation(fileOp.ids, fileOp.mode, path, "cancel");
+        await prepareTransfer({ ...fileOp, path, folderPaths: [] });
       } catch (error) {
         setToast(String(error));
-        setFileOp(null);
       }
     },
-    [fileOp, runFileOperation],
+    [fileOp, prepareTransfer],
   );
   const dropFiles = useCallback(
     async (ids: number[], path: string, copy: boolean) => {
@@ -228,15 +271,35 @@ export function useFileOperations({
       }
       const mode = copy ? "copy" : "move";
       try {
-        const count = await invoke<number>("get_file_operation_conflicts", { assetIds: ids, targetFolderPath: path });
-        if (count) setFileConflict({ ids, mode, path, count });
-        else void runFileOperation(ids, mode, path, "cancel");
+        await prepareTransfer({ ids, mode, path, folderPaths: [] });
       } catch (error) {
         setToast(String(error));
       }
     },
-    [appInfo, runFileOperation],
+    [appInfo, prepareTransfer],
   );
+  useEffect(() => {
+    const onDrop = async (event: Event) => {
+      const { ids, path, copy } = (event as CustomEvent<GridDrop>).detail;
+      if (appInfo?.readonly) {
+        setToast("Katalóg je iba na čítanie");
+        return;
+      }
+      try {
+        const plan = await invoke<import("../bindings/AssetDropPlan").AssetDropPlan>("get_asset_drop_plan", {
+          assetIds: ids,
+          target: path,
+        });
+        await prepareTransfer({ ids: plan.fileIds, folderPaths: plan.folderPaths, path, mode: copy ? "copy" : "move" });
+      } catch (error) {
+        const message = String(error);
+        setToast(message);
+        window.setTimeout(() => setToast((current) => current === message ? "" : current), 4500);
+      }
+    };
+    window.addEventListener(GRID_DROP_EVENT, onDrop);
+    return () => window.removeEventListener(GRID_DROP_EVENT, onDrop);
+  }, [appInfo?.readonly, prepareTransfer, setToast]);
   const folderAction = useCallback(
     async (action: "reveal" | "copyPath" | "rename" | "delete" | "cut" | "copy" | "paste", path: string) => {
       if (action === "copyPath") {

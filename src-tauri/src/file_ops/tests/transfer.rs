@@ -202,6 +202,64 @@ fn conflicts_skip_keep_both_and_overwrite_refusal() {
 }
 
 #[test]
+fn conflict_details_pair_disk_files_and_limit_results() {
+    let root = temp();
+    let (_, manager) = set_up(&root, None);
+    seed_asset_path(&manager.db, &root);
+    let target = root.join("dst");
+    fs::write(target.join("a.jpg"), b"existing").unwrap();
+    let png = image::RgbImage::new(220, 110);
+    for id in 2u8..=10 {
+        let name = format!("{id}.png");
+        let source_path = root.join("src").join(&name);
+        fs::write(&source_path, vec![b'a'; usize::from(id)]).unwrap();
+        png.save(target.join(&name)).unwrap();
+        manager.db.lock().unwrap().execute(
+            "INSERT INTO assets (id,folder_id,name,ext,ext_lower,is_listed,path) VALUES (?1,2,?2,'png','png',1,?3)",
+            rusqlite::params![id, name, source_path.to_string_lossy()],
+        ).unwrap();
+    }
+
+    let ids = (1..=10).collect::<Vec<_>>();
+    let details = manager.file_conflict_details(&ids, target.to_str().unwrap()).unwrap();
+    assert_eq!(details.count, manager.preview_conflicts(&ids, target.to_str().unwrap(), None).unwrap());
+    assert_eq!(details.count, 10);
+    assert_eq!(details.pairs.len(), 8);
+    let first = &details.pairs[0];
+    assert_eq!(Path::new(&first.source_path), root.join("src/a.jpg"));
+    assert_eq!(Path::new(&first.target_path), target.join("a.jpg"));
+    assert_eq!((first.source_size, first.target_size), (Some(3), Some(8)));
+    assert_eq!(
+        first.target_modified,
+        Some(crate::listing::system_time_iso(fs::metadata(target.join("a.jpg")).unwrap().modified().unwrap()))
+    );
+    let second = &details.pairs[1];
+    assert_eq!(second.target_size, Some(fs::metadata(target.join("2.png")).unwrap().len()));
+    let preview = second.target_preview.as_ref().unwrap();
+    assert_eq!((preview.width, preview.height), (220, 110));
+    assert!(preview.thumbnail.as_deref().unwrap().starts_with("data:image/jpeg;base64,"));
+    assert!(first.target_preview.is_none());
+    assert!(manager.file_conflict_details(&ids, root.join("src").to_str().unwrap()).unwrap().pairs.is_empty());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn conflict_details_show_the_sidecar_when_the_main_name_is_free() {
+    let root = temp();
+    let (_, manager) = set_up(&root, None);
+    seed_asset_path(&manager.db, &root);
+    fs::write(root.join("src/a.xmp"), b"xmp").unwrap();
+    let target = root.join("dst");
+    fs::write(target.join("a.xmp"), b"existing xmp").unwrap();
+
+    let details = manager.file_conflict_details(&[1], target.to_str().unwrap()).unwrap();
+    assert_eq!(details.count, 1);
+    assert_eq!(Path::new(&details.pairs[0].target_path), target.join("a.xmp"));
+    assert_eq!(Path::new(&details.pairs[0].source_path), root.join("src/a.xmp"));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn cross_volume_switch_and_uncatalogued_move_are_testable() {
     let root = temp();
     let (disk, manager) = set_up(&root, Some(false));

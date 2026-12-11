@@ -1,7 +1,9 @@
 use crate::journal::{FileCatalogCopy, FileCatalogMove};
+use base64::Engine;
+use image::{ImageDecoder, ImageFormat, ImageReader};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::io;
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -18,6 +20,78 @@ pub enum ConflictPolicy {
     Skip,
     KeepBoth,
     Cancel,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "./"))]
+pub struct FileConflictDetails {
+    pub count: usize,
+    pub pairs: Vec<FileConflictPair>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "./"))]
+pub struct FileConflictPair {
+    pub source_path: String,
+    pub target_path: String,
+    pub source_size: Option<u64>,
+    pub target_size: Option<u64>,
+    pub source_modified: Option<String>,
+    pub target_modified: Option<String>,
+    pub source_preview: Option<ConflictImagePreview>,
+    pub target_preview: Option<ConflictImagePreview>,
+    pub target_present: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "./"))]
+pub struct ConflictImagePreview {
+    pub width: u32,
+    pub height: u32,
+    pub thumbnail: Option<String>,
+}
+
+fn conflict_metadata(path: &Path) -> Option<std::fs::Metadata> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    metadata.is_file().then_some(metadata)
+}
+
+fn conflict_image_preview(path: &Path, metadata: Option<&std::fs::Metadata>) -> Option<ConflictImagePreview> {
+    if metadata?.len() > 32 * 1024 * 1024 {
+        return None;
+    }
+    let format = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        "png" => ImageFormat::Png,
+        _ => return None,
+    };
+    let reader = ImageReader::with_format(BufReader::new(std::fs::File::open(path).ok()?), format);
+    let mut decoder = reader.into_decoder().ok()?;
+    let (width, height) = decoder.dimensions();
+    let thumbnail = (u64::from(width) * u64::from(height) <= 40_000_000)
+        .then(|| {
+            let orientation = decoder.orientation().ok();
+            let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+            if let Some(orientation) = orientation {
+                image.apply_orientation(orientation);
+            }
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+                .encode_image(&image.thumbnail(144, 144).to_rgb8())
+                .ok()?;
+            Some(format!(
+                "data:image/jpeg;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(jpeg)
+            ))
+        })
+        .flatten();
+    Some(ConflictImagePreview { width, height, thumbnail })
 }
 
 fn copy_transfers(fs: &dyn FileSystemOps, pairs: &[Transfer]) -> Result<Vec<Transfer>, String> {
@@ -163,13 +237,47 @@ pub(super) fn slovak_files(n: usize) -> &'static str {
 
 impl FileManager {
     pub fn preview_conflicts(&self, ids: &[i64], target: &str, rename_base: Option<&str>) -> Result<usize, String> {
+        Ok(self.conflicting_plans(ids, target, rename_base)?.len())
+    }
+
+    fn conflicting_plans(&self, ids: &[i64], target: &str, rename_base: Option<&str>) -> Result<Vec<Plan>, String> {
         let folder = self.validate_folder(target)?;
         let sources = self.resolve_sources(ids)?;
-        let plans = self.plan(&sources, &folder, rename_base)?;
-        Ok(plans
-            .iter()
+        Ok(self.plan(&sources, &folder, rename_base)?
+            .into_iter()
             .filter(|p| !path_eq(p.source.path.parent().unwrap_or(Path::new("")), &folder) && p.conflict)
-            .count())
+            .collect())
+    }
+
+    pub(crate) fn file_conflict_details(&self, ids: &[i64], target: &str) -> Result<FileConflictDetails, String> {
+        let plans = self.conflicting_plans(ids, target, None)?;
+        let count = plans.len();
+        let pairs = plans
+            .iter()
+            .take(8)
+            .map(|plan| {
+                // Show the actual blocking pair if only an XMP sidecar collides.
+                let existing = plan.pairs.iter().find(|pair| self.fs.exists(&pair.to));
+                let pair = existing.unwrap_or(&plan.pairs[0]);
+                let source = conflict_metadata(&pair.from);
+                let target = conflict_metadata(&pair.to);
+                let modified = |metadata: Option<&std::fs::Metadata>| {
+                    metadata?.modified().ok().map(crate::listing::system_time_iso)
+                };
+                FileConflictPair {
+                    source_path: pair.from.to_string_lossy().into_owned(),
+                    target_path: pair.to.to_string_lossy().into_owned(),
+                    source_size: source.as_ref().map(std::fs::Metadata::len),
+                    target_size: target.as_ref().map(std::fs::Metadata::len),
+                    source_modified: modified(source.as_ref()),
+                    target_modified: modified(target.as_ref()),
+                    source_preview: conflict_image_preview(&pair.from, source.as_ref()),
+                    target_preview: conflict_image_preview(&pair.to, target.as_ref()),
+                    target_present: existing.is_some(),
+                }
+            })
+            .collect();
+        Ok(FileConflictDetails { count, pairs })
     }
 
     pub fn uncategorized_photos_for_move(

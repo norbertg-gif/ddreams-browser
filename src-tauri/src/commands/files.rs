@@ -1,7 +1,7 @@
 use super::{AppInfoState, DatabaseState, FileManagerState, FormatsState, ListingState};
 use crate::ai::AiState;
 use crate::db;
-use crate::file_ops::{ConflictPolicy, FileOperationResult};
+use crate::file_ops::{ConflictPolicy, FileConflictDetails, FileOperationResult};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use tauri::{Emitter, State};
@@ -13,6 +13,91 @@ pub fn get_file_operation_conflicts(
     target_folder_path: String,
 ) -> Result<usize, String> {
     state.0.preview_conflicts(&asset_ids, &target_folder_path, None)
+}
+
+#[tauri::command(async)]
+pub fn get_file_operation_conflict_details(
+    state: State<'_, FileManagerState>,
+    asset_ids: Vec<i64>,
+    target_folder_path: String,
+) -> Result<FileConflictDetails, String> {
+    state.0.file_conflict_details(&asset_ids, &target_folder_path)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export, export_to = "./"))]
+pub struct AssetDropPlan {
+    file_ids: Vec<i64>,
+    folder_paths: Vec<String>,
+}
+
+#[tauri::command(async)]
+pub fn get_asset_drop_plan(
+    listing: State<'_, ListingState>,
+    asset_ids: Vec<i64>,
+    target: String,
+) -> Result<AssetDropPlan, String> {
+    let mut plan = AssetDropPlan { file_ids: Vec::new(), folder_paths: Vec::new() };
+    for id in asset_ids {
+        if id >= 0 {
+            plan.file_ids.push(id);
+            continue;
+        }
+        let asset = listing.0.asset(id).ok_or("Položka už nie je v zozname. Vyber ju znova.")?;
+        if asset.is_directory {
+            let path = asset.path.ok_or("Cesta priečinka nie je dostupná.")?;
+            if !plan.folder_paths.contains(&path) {
+                plan.folder_paths.push(path);
+            }
+        } else {
+            plan.file_ids.push(id);
+        }
+    }
+    if target.is_empty() {
+        return Err("Položky sa dajú vložiť iba do priečinka na disku.".into());
+    }
+    for path in &plan.folder_paths {
+        validate_folder_drop(path, &target)?;
+    }
+    Ok(plan)
+}
+
+fn validate_folder_drop(path: &str, target: &str) -> Result<(), String> {
+    let resolve = |value: &str| {
+        let path = Path::new(value);
+        if !path.is_absolute() || !path.is_dir() {
+            return Err(format!("Priečinok nie je dostupný: {value}"));
+        }
+        std::fs::canonicalize(path).map_err(|error| format!("Priečinok nie je dostupný: {value} ({error})"))
+    };
+    let source = resolve(path)?;
+    let target = resolve(target)?;
+    if source.file_name().is_none() || target.file_name().is_none() {
+        return Err("Priečinok sa nedá presunúť ani kopírovať z koreňa disku alebo doň.".into());
+    }
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    #[cfg(windows)]
+    let is_link = {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    };
+    #[cfg(not(windows))]
+    let is_link = metadata.is_symlink();
+    if is_link {
+        return Err("Odkaz na priečinok sa nedá presunúť ani kopírovať potiahnutím.".into());
+    }
+    let key = |path: &Path| crate::journal::normalize_fs_path(&path.to_string_lossy());
+    let source_key = key(&source);
+    let target_key = key(&target);
+    if target_key == source_key || target_key.starts_with(&format!("{source_key}\\")) {
+        return Err("Priečinok nemožno vložiť do seba ani do jeho podpriečinka.".into());
+    }
+    if source.parent().is_some_and(|parent| key(parent) == target_key) {
+        return Err("Priečinok už je v tomto umiestnení.".into());
+    }
+    Ok(())
 }
 
 #[tauri::command(async)]
@@ -161,9 +246,13 @@ pub async fn move_folder(
     state: State<'_, FileManagerState>,
     path: String,
     target: String,
+    drag_drop: Option<bool>,
 ) -> Result<crate::file_ops::FileOperationResult, String> {
     let manager = state.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if drag_drop == Some(true) {
+            validate_folder_drop(&path, &target)?;
+        }
         manager.move_folder_with_progress(&path, &target, |done, total| {
             let _ = app.emit(
                 "file-operation-progress",
@@ -185,9 +274,13 @@ pub async fn copy_folder(
     state: State<'_, FileManagerState>,
     path: String,
     target: String,
+    drag_drop: Option<bool>,
 ) -> Result<crate::file_ops::FileOperationResult, String> {
     let manager = state.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if drag_drop == Some(true) {
+            validate_folder_drop(&path, &target)?;
+        }
         manager.copy_folder_with_progress(&path, &target, |done, total| {
             let _ = app.emit(
                 "file-operation-progress",
@@ -513,4 +606,31 @@ pub async fn delete_files(
     .map_err(|e| e.to_string())?;
     ai.0.forget(purged);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_drop_rejects_self_descendant_parent_and_volume_root() {
+        let root = std::env::temp_dir().join(format!(
+            "ddreams-folder-drop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let source = root.join("source");
+        let child = source.join("child");
+        let sibling = root.join("source-other");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        let source_str = source.to_str().unwrap();
+        let volume_root = root.ancestors().find(|ancestor| ancestor.file_name().is_none()).unwrap();
+        assert!(validate_folder_drop(source_str, source_str).unwrap_err().contains("do seba"));
+        assert!(validate_folder_drop(source_str, child.to_str().unwrap()).unwrap_err().contains("podpriečinka"));
+        assert!(validate_folder_drop(source_str, root.to_str().unwrap()).unwrap_err().contains("už je"));
+        assert!(validate_folder_drop(source_str, volume_root.to_str().unwrap()).unwrap_err().contains("koreňa"));
+        assert!(validate_folder_drop(source_str, sibling.to_str().unwrap()).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

@@ -1,4 +1,19 @@
 #[test]
+fn folder_move_refuses_an_existing_destination_without_merging() {
+    let root = temp();
+    let (_, manager) = set_up(&root, None);
+    let source = root.join("src");
+    let target = root.join("dst");
+    fs::create_dir(target.join("src")).unwrap();
+    fs::write(target.join("src/a.jpg"), b"original").unwrap();
+    let error = manager.move_folder(source.to_str().unwrap(), target.to_str().unwrap()).unwrap_err();
+    assert!(error.contains("už existuje"));
+    assert_eq!(fs::read(source.join("a.jpg")).unwrap(), b"abc");
+    assert_eq!(fs::read(target.join("src/a.jpg")).unwrap(), b"original");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn failed_folder_record_removes_copy_only_when_source_is_safe() {
     for (copy, same_volume, fail_restore) in [
         (true, true, false),
@@ -160,11 +175,16 @@ fn folder_copy_has_no_catalogue_rows_and_refuses_conflicts_and_descendants() {
             .copy_folder(source.to_str().unwrap(), target.to_str().unwrap())
             .is_err()
     );
+    let child = source.join("child");
+    fs::create_dir(&child).unwrap();
     assert!(
         manager
-            .move_folder(source.to_str().unwrap(), source.join("child").to_str().unwrap())
-            .is_err()
+            .move_folder(source.to_str().unwrap(), child.to_str().unwrap())
+            .unwrap_err()
+            .contains("podpriečinka")
     );
+    assert_eq!(fs::read(source.join("a.jpg")).unwrap(), b"abc");
+    assert!(!child.join("src").exists());
     let _ = fs::remove_dir_all(root);
 }
 

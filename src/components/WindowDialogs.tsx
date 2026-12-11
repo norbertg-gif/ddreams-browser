@@ -19,6 +19,57 @@ import type { useIptc } from "../hooks/useIptc";
 export type AbTaggedChoice = "exclude" | "include" | "cancel";
 export type AbTaggedPrompt = { count: number; onChoose: (choice: AbTaggedChoice) => void };
 
+const conflictDate = new Intl.DateTimeFormat("sk-SK", { dateStyle: "medium", timeStyle: "medium" });
+type ConflictImagePreview = import("../bindings/ConflictImagePreview").ConflictImagePreview;
+
+function ConflictFile({
+  path, size, modified, preview, larger, newer,
+}: {
+  path: string;
+  size: number | null;
+  modified: string | null;
+  preview: ConflictImagePreview | null;
+  larger: boolean;
+  newer: boolean;
+}) {
+  const name = path.split(/[\\/]/).pop() || path;
+  const type = /\.([^.]+)$/.exec(name)?.[1]?.toUpperCase();
+  const timestamp = modified ? Date.parse(modified) : NaN;
+  return (
+    <div className="conflict-file">
+      <div className="conflict-thumbnail">
+        {preview?.thumbnail ? <img src={preview.thumbnail} alt="" /> : <span>{type || "Súbor"}</span>}
+      </div>
+      <div className="conflict-file-info">
+        <strong title={path}>{name}</strong>
+        <span className={larger ? "conflict-highlight" : undefined}>
+          {formatBytes(size)}{larger && " · väčší"}
+        </span>
+        <span className={newer ? "conflict-highlight" : undefined}>
+          {Number.isFinite(timestamp) ? conflictDate.format(timestamp) : "—"}{newer && " · novší"}
+        </span>
+        {preview && <span>{preview.width} × {preview.height} px</span>}
+      </div>
+    </div>
+  );
+}
+
+function ConflictRow({ pair }: { pair: import("../bindings/FileConflictPair").FileConflictPair }) {
+  const { sourceSize, targetSize, sourceModified, targetModified } = pair;
+  const sizeDifference = sourceSize != null && targetSize != null ? sourceSize - targetSize : 0;
+  const timeDifference = sourceModified && targetModified ? Date.parse(sourceModified) - Date.parse(targetModified) : 0;
+  return (
+    <div className="conflict-row">
+      {pair.targetPresent ? (
+        <ConflictFile path={pair.targetPath} size={targetSize} modified={targetModified} preview={pair.targetPreview}
+          larger={sizeDifference < 0} newer={timeDifference < 0} />
+      ) : <p title={pair.targetPath}>Rovnaký názov v tejto dávke</p>}
+      <ConflictFile path={pair.sourcePath} size={sourceSize} modified={sourceModified} preview={pair.sourcePreview}
+        larger={sizeDifference > 0} newer={timeDifference > 0} />
+    </div>
+  );
+}
+
 type WindowDialogsProps = {
   abTaggedPrompt: AbTaggedPrompt | null;
   slovakItems: (count: number) => string;
@@ -306,11 +357,16 @@ export function WindowDialogs({
               }
             }}
           >
-            <b id="move-uncategorized-title">Presunúť fotky bez kategórie?</b>
+            <b id="move-uncategorized-title">
+              {moveWarning.folderPaths.length ? "Potvrdiť presun do priečinka?" : "Presunúť fotky bez kategórie?"}
+            </b>
             <p id="move-uncategorized-description">
+              {moveWarning.folderPaths.length > 0 && (
+                <>Počet priečinkov na presun: {moveWarning.folderPaths.length}.<br />Cieľ: {moveWarning.path}<br /></>
+              )}
               {moveWarning.count === 1
                 ? "Fotka, ktorú presúvaš, nie je v žiadnej kategórii."
-                : `Počet presúvaných fotiek bez kategórie: ${moveWarning.count}.`}
+                : moveWarning.count > 0 && `Počet presúvaných fotiek bez kategórie: ${moveWarning.count}.`}
             </p>
             <div className="confirm-actions">
               <button autoFocus onClick={() => setMoveWarning(null)}>
@@ -318,12 +374,11 @@ export function WindowDialogs({
               </button>
               <button
                 onClick={() => {
-                  const { ids, path, conflict } = moveWarning;
                   setMoveWarning(null);
-                  void runFileOperation(ids, "move", path, conflict, true);
+                  void runFileOperation(moveWarning, moveWarning.conflict, true);
                 }}
               >
-                Presunúť aj tak
+                {moveWarning.count ? "Presunúť aj tak" : "Presunúť"}
               </button>
             </div>
           </div>
@@ -331,25 +386,32 @@ export function WindowDialogs({
       )}
       {fileConflict && (
         <div className="modal-backdrop">
-          <section className="file-op-dialog conflict-dialog">
-            <header>Konflikt názvov</header>
+          <section className="file-op-dialog conflict-dialog" role="dialog" aria-modal="true" aria-labelledby="file-conflict-title">
+            <header id="file-conflict-title">Konflikt názvov</header>
             <p>
-              V cieli už existuje {fileConflict.count}{" "}
-              {fileConflict.count === 1 ? "súbor" : fileConflict.count < 5 ? "súbory" : "súborov"} s rovnakým názvom.
+              Počet súborov s konfliktom názvu: {fileConflict.count}.
             </p>
+            <div className="conflict-row conflict-headings">
+              <strong>Originál v cieli</strong>
+              <strong>{fileConflict.mode === "move" ? "Presúvaný" : "Kopírovaný"}</strong>
+            </div>
+            <div className="conflict-list">
+              {fileConflict.pairs.map((pair, index) => <ConflictRow key={`${pair.sourcePath}-${index}`} pair={pair} />)}
+              {fileConflict.count > fileConflict.pairs.length && <p>a ďalších {fileConflict.count - fileConflict.pairs.length}</p>}
+            </div>
             <footer>
               <button
                 onClick={() => {
-                  void runFileOperation(fileConflict.ids, fileConflict.mode, fileConflict.path, "skip");
                   setFileConflict(null);
+                  void runFileOperation(fileConflict, "skip");
                 }}
               >
                 Preskočiť
               </button>
               <button
                 onClick={() => {
-                  void runFileOperation(fileConflict.ids, fileConflict.mode, fileConflict.path, "keep_both");
                   setFileConflict(null);
+                  void runFileOperation(fileConflict, "keep_both");
                 }}
               >
                 Ponechať oba (pridať číslo)

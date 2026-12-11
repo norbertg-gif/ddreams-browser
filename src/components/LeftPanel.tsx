@@ -9,6 +9,7 @@ import Splitter from "./Splitter";
 import { readStored, writeStored } from "../storage";
 import { expandedNodes, folderTreeKey, toggleSetItem, usePersistentSet } from "../uiState";
 import { useSpringOpen } from "../hooks/useSpringOpen";
+import { ASSET_DRAG_TYPE, GRID_DRAG_TYPE, dispatchGridDrop } from "../hooks/useFileOperations";
 
 type Shortcut = { name: string; path: string };
 const DEFAULT_SHORTCUTS: Shortcut[] = [];
@@ -193,7 +194,31 @@ function FolderRow({ folder, depth, activeIds, expanded, childrenMap, loading, r
     rule?.partiallyExcluded ? "Katalogizovaný, niektoré podpriečinky vylúčené" : "",
   ].filter(Boolean).join("\n");
   return <div>
-    <div ref={el => { if (el) for (const id of folder.folderIds ?? [folder.id]) rowRefs.current.set(id, el); }} className={`tree-row folder-row ${clipboardPath&&folder.path?.toLowerCase()===clipboardPath.toLowerCase()?"clipboard-dim":""} ${dropTarget?"drop-target":""} ${(folder.folderIds ?? [folder.id]).some(id => activeIds.has(id)) ? "active" : ""}`} style={{ paddingLeft: 8 + depth * 14 }} onDragEnter={spring.onDragEnter} onDragOver={e=>{spring.onDragOver(e);if(!e.dataTransfer.types.includes("application/x-ddreams-asset-ids"))return;e.preventDefault();e.dataTransfer.dropEffect=e.ctrlKey?"copy":"move";setDropTarget(true)}} onDragLeave={e=>{spring.onDragLeave(e);setDropTarget(false)}} onDrop={e=>{spring.onDrop();const raw=e.dataTransfer.getData("application/x-ddreams-asset-ids");if(!raw)return;e.preventDefault();e.stopPropagation();setDropTarget(false);try{const ids=JSON.parse(raw) as number[];if(ids.length&&folder.path)onFileDrop?.(ids,folder.path,e.ctrlKey)}catch{}}} tabIndex={0} onFocus={()=>{if(folder.path)window.dispatchEvent(new CustomEvent("ddreams-tree-focus",{detail:folder.path}))}} onKeyDown={e=>{if(folder.path&&(e.key==="F2"||e.key==="Delete"||(e.ctrlKey&&["x","c","v"].includes(e.key.toLowerCase()))))e.stopPropagation();if(e.key==="F2"&&folder.path){e.preventDefault();onFolderAction?.("rename",folder.path)}else if(e.key==="Delete"&&folder.path){e.preventDefault();onFolderAction?.("delete",folder.path)}else if(e.ctrlKey&&e.key.toLowerCase()==="x"&&folder.path){e.preventDefault();onFolderAction?.("cut",folder.path)}else if(e.ctrlKey&&e.key.toLowerCase()==="c"&&folder.path){e.preventDefault();onFolderAction?.("copy",folder.path)}else if(e.ctrlKey&&e.key.toLowerCase()==="v"&&folder.path){e.preventDefault();onFolderAction?.("paste",folder.path)}}} onContextMenu={e=>{e.preventDefault();if(folder.path)setFolderMenu({x:e.clientX,y:e.clientY})}}>
+    <div ref={el => { if (el) for (const id of folder.folderIds ?? [folder.id]) rowRefs.current.set(id, el); }} className={`tree-row folder-row ${clipboardPath&&folder.path?.toLowerCase()===clipboardPath.toLowerCase()?"clipboard-dim":""} ${dropTarget?"drop-target":""} ${(folder.folderIds ?? [folder.id]).some(id => activeIds.has(id)) ? "active" : ""}`} style={{ paddingLeft: 8 + depth * 14 }} onDragEnter={spring.onDragEnter} onDragOver={e => {
+      spring.onDragOver(e);
+      if (!e.dataTransfer.types.includes(ASSET_DRAG_TYPE)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = e.ctrlKey ? "copy" : "move";
+      setDropTarget(true);
+    }} onDragLeave={e => {
+      spring.onDragLeave(e);
+      setDropTarget(false);
+    }} onDrop={e => {
+      spring.onDrop();
+      setDropTarget(false);
+      if (e.dataTransfer.types.includes(GRID_DRAG_TYPE)) {
+        dispatchGridDrop(e, folder.path ?? "");
+        return;
+      }
+      const raw = e.dataTransfer.getData(ASSET_DRAG_TYPE);
+      if (!raw || !folder.path) return;
+      e.preventDefault();
+      e.stopPropagation();
+      try {
+        const ids = JSON.parse(raw) as number[];
+        if (ids.length) onFileDrop?.(ids, folder.path, e.ctrlKey);
+      } catch {}
+    }} tabIndex={0} onFocus={()=>{if(folder.path)window.dispatchEvent(new CustomEvent("ddreams-tree-focus",{detail:folder.path}))}} onKeyDown={e=>{if(folder.path&&(e.key==="F2"||e.key==="Delete"||(e.ctrlKey&&["x","c","v"].includes(e.key.toLowerCase()))))e.stopPropagation();if(e.key==="F2"&&folder.path){e.preventDefault();onFolderAction?.("rename",folder.path)}else if(e.key==="Delete"&&folder.path){e.preventDefault();onFolderAction?.("delete",folder.path)}else if(e.ctrlKey&&e.key.toLowerCase()==="x"&&folder.path){e.preventDefault();onFolderAction?.("cut",folder.path)}else if(e.ctrlKey&&e.key.toLowerCase()==="c"&&folder.path){e.preventDefault();onFolderAction?.("copy",folder.path)}else if(e.ctrlKey&&e.key.toLowerCase()==="v"&&folder.path){e.preventDefault();onFolderAction?.("paste",folder.path)}}} onContextMenu={e=>{e.preventDefault();if(folder.path)setFolderMenu({x:e.clientX,y:e.clientY})}}>
       <button className="tree-toggle" aria-label={open ? "Zbaliť" : "Rozbaliť"} onClick={() => void onToggle(folder)}>{loading.has(folder.id) ? "·" : open ? "▾" : "▸"}</button>
       <button className="tree-label" onClick={() => onNavigate(folder)} title={folder.path ?? folder.name}><span className={depth===0?"drive-glyph":"folder-glyph"}>{hasDot && <span
         className={`folder-catalogue-dot${directlyCatalogued ? "" : " light"}${rule?.partiallyExcluded ? " partial" : ""}`}
