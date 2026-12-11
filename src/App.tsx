@@ -53,7 +53,7 @@ import { useGpsIds } from "./hooks/useGpsIds";
 import { WindowTopBar } from "./components/WindowTopBar";
 import { WindowToolbar } from "./components/WindowToolbar";
 import { ViewerOverlay } from "./components/ViewerOverlay";
-import { WindowDialogs } from "./components/WindowDialogs";
+import { WindowDialogs, type AbTaggedChoice, type AbTaggedPrompt } from "./components/WindowDialogs";
 import "./App.css";
 import "./manage.css";
 
@@ -370,6 +370,7 @@ export default function App() {
     viewerAssets,
   });
   const { requestQuarantineMove, requestQuarantineDelete } = quarantine;
+  const [abTaggedPrompt, setAbTaggedPrompt] = useState<AbTaggedPrompt | null>(null);
   const openingAb = useRef(false);
   const openAbSelection = async (count: number, loadPhotos: () => Promise<GridAsset[] | null>) => {
     if (openingAb.current || abSelection || comparison) return;
@@ -380,8 +381,20 @@ export default function App() {
         throw new Error("Najprv nastav priečinok karantény v Nastaveniach");
       if (count > MAX_AB_PHOTOS) throw new Error(`A/B výber podporuje najviac ${MAX_AB_PHOTOS} vybraných položiek.`);
       if (count < 2) throw new Error("Vyber aspoň dve použiteľné fotky.");
-      const photos = await loadPhotos();
-      if (!photos || viewerState.currentViewer.current) return;
+      const loaded = await loadPhotos();
+      if (!loaded || viewerState.currentViewer.current) return;
+      const untagged = loaded.filter(({ asset }) => !asset.tagged);
+      const taggedCount = loaded.length - untagged.length;
+      let photos = loaded;
+      if (taggedCount) {
+        const choice = await new Promise<AbTaggedChoice>((onChoose) => {
+          setAbTaggedPrompt({ count: taggedCount, onChoose });
+        });
+        setAbTaggedPrompt(null);
+        restoreGridFocus();
+        if (choice === "cancel" || viewerState.currentViewer.current) return;
+        if (choice === "exclude") photos = untagged;
+      }
       const skipped = count - photos.length;
       if (photos.length < 2) throw new Error(`Na A/B výber treba aspoň dve použiteľné fotky. Preskočené položky: ${skipped}.`);
       setAbSelection({ photos, skipped });
@@ -481,7 +494,7 @@ export default function App() {
         navigation={navigation}
         ai={ai}
       />
-      <div className="workspace" inert={!!comparison || !!abSelection}>
+      <div className="workspace" inert={!!comparison || !!abSelection || !!abTaggedPrompt}>
         <LeftPanel
           hosts={dockHosts}
           onNavigate={navigate}
@@ -836,7 +849,7 @@ export default function App() {
                 onCompare={(photos) => { if (!openingAb.current) openComparison(photos); }}
                 onAbSelect={(count, loadPhotos) => void openAbSelection(count, loadPhotos)}
                 onWriteIptc={(ids) => void openIptcWrite(ids)}
-                comparisonOpen={!!comparison || !!abSelection}
+                comparisonOpen={!!comparison || !!abSelection || !!abTaggedPrompt}
                 onOpen={(asset, index) => {
                   if (asset.isDirectory) {
                     const id = asset.folderId ?? asset.id;
@@ -967,6 +980,7 @@ export default function App() {
         />
       )}
       <WindowDialogs
+        abTaggedPrompt={abTaggedPrompt}
         slovakItems={slovakItems}
         appInfo={appInfo}
         thumbnailInfo={thumbnailInfo}

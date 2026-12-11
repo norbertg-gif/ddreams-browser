@@ -111,6 +111,8 @@
   color: #fff;
 }
 .thumbnail-info-dialog .primary-action,
+.confirm-actions button.primary-action,
+.confirm-actions button.primary-action:hover:not(:disabled),
 .confirm-actions button.backup-primary {
   background: var(--accent);
   border-color: var(--accent);

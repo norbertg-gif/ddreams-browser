@@ -16,7 +16,11 @@ import type { useFileOperations } from "../hooks/useFileOperations";
 import type { useAiSettings, useAi } from "../hooks/useAi";
 import type { useIptc } from "../hooks/useIptc";
 
+export type AbTaggedChoice = "exclude" | "include" | "cancel";
+export type AbTaggedPrompt = { count: number; onChoose: (choice: AbTaggedChoice) => void };
+
 type WindowDialogsProps = {
+  abTaggedPrompt: AbTaggedPrompt | null;
   slovakItems: (count: number) => string;
   appInfo: AppInfo | null;
   thumbnailInfo: ThumbnailInfoConfig;
@@ -93,6 +97,7 @@ type WindowDialogsProps = {
 };
 
 export function WindowDialogs({
+  abTaggedPrompt,
   slovakItems,
   appInfo,
   thumbnailInfo,
@@ -178,6 +183,59 @@ export function WindowDialogs({
   };
   return (
     <>
+      {abTaggedPrompt && (
+        <div className="modal-backdrop">
+          <div
+            className="confirm-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="ab-tagged-title"
+            aria-describedby="ab-tagged-description"
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                abTaggedPrompt.onChoose("cancel");
+              } else if (event.key === "Tab") {
+                const buttons = event.currentTarget.querySelectorAll("button");
+                const first = buttons[0];
+                const last = buttons[buttons.length - 1];
+                if (event.target === (event.shiftKey ? first : last)) {
+                  event.preventDefault();
+                  (event.shiftKey ? last : first).focus();
+                }
+              }
+            }}
+          >
+            <b id="ab-tagged-title">Označené fotky vo výbere</b>
+            <p id="ab-tagged-description">
+              Vo výbere{" "}
+              {abTaggedPrompt.count === 1
+                ? "je 1 označená fotka"
+                : abTaggedPrompt.count < 5
+                  ? `sú ${abTaggedPrompt.count} označené fotky`
+                  : `je ${abTaggedPrompt.count} označených fotiek`}{" "}
+              (oranžová fajka). Zaradiť označené do A/B porovnania?
+            </p>
+            <div className="confirm-actions">
+              <button
+                type="button"
+                className="primary-action"
+                autoFocus
+                onClick={() => abTaggedPrompt.onChoose("exclude")}
+              >
+                Vynechať označené
+              </button>
+              <button type="button" onClick={() => abTaggedPrompt.onChoose("include")}>
+                Zaradiť všetky
+              </button>
+              <button type="button" onClick={() => abTaggedPrompt.onChoose("cancel")}>
+                Zrušiť
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {iptcIds && (
         <IptcWriteDialog
           ids={iptcIds}
