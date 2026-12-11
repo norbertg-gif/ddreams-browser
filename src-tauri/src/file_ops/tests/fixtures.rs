@@ -6,6 +6,8 @@ struct TestFs {
     recycle: PathBuf,
     copied_mtime_offset: AtomicI64,
     recycled: std::sync::Mutex<std::collections::HashMap<PathBuf, PathBuf>>,
+    late_no_bin: std::sync::Mutex<HashSet<PathBuf>>,
+    failed_metadata: std::sync::Mutex<HashSet<PathBuf>>,
 }
 
 impl TestFs {
@@ -30,6 +32,9 @@ impl FileSystemOps for TestFs {
         NativeFileSystem.is_symlink(p)
     }
     fn metadata(&self, p: &Path) -> io::Result<fs::Metadata> {
+        if self.failed_metadata.lock().unwrap().contains(p) {
+            return Err(io::Error::other("simulated metadata failure"));
+        }
         fs::metadata(p)
     }
     fn same_volume(&self, a: &Path, b: &Path) -> bool {
@@ -93,6 +98,14 @@ impl FileSystemOps for TestFs {
     fn has_recycle_bin(&self, path: &Path) -> bool {
         !path.to_string_lossy().contains("nobin")
     }
+    fn recycle_overwrite(&self, path: &Path) -> Result<Option<OverwriteRecycle>, String> {
+        assert!(self.has_recycle_bin(path));
+        if self.late_no_bin.lock().unwrap().contains(path) {
+            return Ok(None);
+        }
+        self.recycle_delete(&[path.to_owned()])?;
+        Ok(Some(OverwriteRecycle { original: path.to_owned(), item: None }))
+    }
     fn restore_recycled(&self, original: &Path) -> Result<(), String> {
         if self.failed_restores.lock().unwrap().contains(original) {
             return Err("simulated restore failure".into());
@@ -149,6 +162,8 @@ fn set_up(root: &Path, force_cross: Option<bool>) -> (Arc<TestFs>, FileManager) 
         recycle,
         copied_mtime_offset: AtomicI64::new(i64::MIN),
         recycled: Default::default(),
+        late_no_bin: Default::default(),
+        failed_metadata: Default::default(),
     });
     let manager = manager(root, false, disk.clone());
     (disk, manager)

@@ -14,6 +14,7 @@ use std::time::SystemTime;
 mod delete;
 mod filesystem;
 mod folders;
+mod overwrite;
 mod quarantine_ops;
 mod rename;
 mod sources;

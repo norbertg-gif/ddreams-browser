@@ -7,7 +7,8 @@ use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::filesystem::FileSystemOps;
+use super::filesystem::{FileSystemOps, OverwriteRecycle};
+use super::overwrite::OverwriteTarget;
 use super::rename::{key, path_eq};
 use super::sources::sidecar_pairs;
 use super::{FileManager, FileOperationResult, Plan, Source, Transfer};
@@ -19,6 +20,7 @@ use super::{FileManager, FileOperationResult, Plan, Source, Transfer};
 pub enum ConflictPolicy {
     Skip,
     KeepBoth,
+    Overwrite,
     Cancel,
 }
 
@@ -147,29 +149,29 @@ pub(super) fn copy_then_remove(fs: &dyn FileSystemOps, source: &Path, target: &P
     let before = fs.metadata(source)?;
     let before_modified = before.modified()?;
     fs.copy_no_replace(source, target)?;
-    let copied = fs.metadata(target)?;
-    let copied_modified = copied.modified()?;
-    let source_after = fs.metadata(source)?;
-    let after_modified = source_after.modified()?;
-    let time_difference = if before_modified >= copied_modified {
-        before_modified
+    let result = (|| {
+        let copied = fs.metadata(target)?;
+        let copied_modified = copied.modified()?;
+        let source_after = fs.metadata(source)?;
+        let after_modified = source_after.modified()?;
+        let time_difference = before_modified
             .duration_since(copied_modified)
-            .unwrap_or_else(|error| error.duration())
-    } else {
-        copied_modified
-            .duration_since(before_modified)
-            .unwrap_or_else(|error| error.duration())
-    };
-    if before.len() != copied.len()
-        || before.len() != source_after.len()
-        || before_modified != after_modified
-        || time_difference > std::time::Duration::from_secs(2)
-    {
-        let _ = fs.remove_file(target);
-        return Err(io::Error::other("copy verification failed"));
-    }
-    if let Err(error) = fs.remove_file(source) {
-        let _ = fs.remove_file(target);
+            .unwrap_or_else(|error| error.duration());
+        if before.len() != copied.len()
+            || before.len() != source_after.len()
+            || before_modified != after_modified
+            || time_difference > std::time::Duration::from_secs(2)
+        {
+            return Err(io::Error::other("copy verification failed"));
+        }
+        fs.remove_file(source)
+    })();
+    if let Err(error) = result {
+        if let Err(cleanup) = fs.remove_file(target) {
+            return Err(io::Error::other(format!(
+                "{error}; novú kópiu {} sa nepodarilo odstrániť: {cleanup}", target.display()
+            )));
+        }
         return Err(error);
     }
     Ok(())
@@ -209,13 +211,15 @@ pub(super) fn rollback_moves(fs: &dyn FileSystemOps, done: &[Transfer]) -> Resul
 }
 
 fn remove_created(fs: &dyn FileSystemOps, paths: &[PathBuf]) -> Result<(), String> {
+    let mut errors = Vec::new();
     for path in paths.iter().rev() {
-        if fs.exists(path) {
-            fs.remove_file(path)
-                .map_err(|e| format!("Nepodarilo sa odstrániť čiastočnú kópiu {}: {e}", path.display()))?;
+        if let Err(error) = fs.remove_file(path) {
+            if error.kind() != io::ErrorKind::NotFound {
+                errors.push(format!("Nepodarilo sa odstrániť čiastočnú kópiu {}: {error}", path.display()));
+            }
         }
     }
-    Ok(())
+    if errors.is_empty() { Ok(()) } else { Err(errors.join(" · ")) }
 }
 
 pub(super) fn combine_error(error: impl ToString, rollback: Result<(), String>) -> String {
@@ -293,6 +297,7 @@ impl FileManager {
         for plan in self.plan(&sources, &folder, None)? {
             if path_eq(plan.source.path.parent().unwrap_or(Path::new("")), &folder)
                 || (policy == ConflictPolicy::Skip && plan.conflict)
+                || (policy == ConflictPolicy::Overwrite && plan.conflict && !self.fs.has_recycle_bin(&plan.target))
             {
                 continue;
             }
@@ -369,6 +374,17 @@ impl FileManager {
             return Err("Nie sú vybrané žiadne súbory".into());
         }
         let mut plans = self.plan(&sources, &folder, None)?;
+        let overwrite = policy == ConflictPolicy::Overwrite;
+        // Include inputs omitted by the same-folder check. Another selected file
+        // must never recycle one of those files or its sidecars.
+        let source_paths = if overwrite {
+            plans.iter().flat_map(|plan| &plan.pairs)
+                .map(|pair| std::fs::canonicalize(&pair.from).map(|path| key(&path))
+                    .map_err(|error| format!("{}: {error}", pair.from.display())))
+                .collect::<Result<HashSet<_>, _>>()?
+        } else {
+            HashSet::new()
+        };
         let same_folder_count = plans
             .iter()
             .filter(|plan| path_eq(plan.source.path.parent().unwrap_or(Path::new("")), &folder))
@@ -379,7 +395,7 @@ impl FileManager {
                 change_id: None,
                 summary: "Súbory už sú v tomto priečinku".into(),
                 changed_count: 0,
-                skipped_count: 0,
+                skipped_count: if overwrite { same_folder_count } else { 0 },
                 remapped_ids: Vec::new(),
                 affected_ids: Vec::new(),
                 affected_folder_paths: Vec::new(),
@@ -389,7 +405,8 @@ impl FileManager {
         if conflicts > 0 && policy == ConflictPolicy::Cancel {
             return Err("Operácia bola zrušená".into());
         }
-        let mut skipped = 0usize;
+        let mut skipped = if overwrite { same_folder_count } else { 0 };
+        let mut skipped_no_bin = 0usize;
         let mut reserved = HashSet::new();
         let mut selected = Vec::new();
         for mut plan in plans.drain(..) {
@@ -400,7 +417,24 @@ impl FileManager {
             if policy == ConflictPolicy::KeepBoth {
                 plan = self.number_conflict(plan, &folder, &reserved)?;
             }
-            if plan
+            let replacements = if overwrite {
+                let Some(targets) = self.overwrite_targets(&plan, &source_paths, &reserved)? else {
+                    skipped += 1;
+                    continue;
+                };
+                if targets.iter().any(|target| !self.fs.has_recycle_bin(&target.path)) {
+                    skipped += 1;
+                    skipped_no_bin += 1;
+                    continue;
+                }
+                for target in &targets {
+                    reserved.insert(key(&target.path));
+                }
+                targets
+            } else {
+                Vec::new()
+            };
+            if !overwrite && plan
                 .pairs
                 .iter()
                 .any(|pair| self.fs.exists(&pair.to) || reserved.contains(&key(&pair.to)))
@@ -414,30 +448,48 @@ impl FileManager {
             for pair in &plan.pairs {
                 reserved.insert(key(&pair.to));
             }
-            selected.push(plan);
-        }
-        if selected.is_empty() {
-            return Ok(self.no_change_result(skipped, if copy { "Kopírovanie" } else { "Presun" }));
+            selected.push((plan, replacements));
         }
         let total = selected.len();
         let mut applied = Vec::<Transfer>::new();
-        let mut copied_transfers = Vec::<Transfer>::new();
+        let mut recycled = Vec::<OverwriteRecycle>::new();
+        let mut replaced_paths = Vec::<String>::new();
+        let mut overwritten = 0;
         let mut moved_catalog = Vec::new();
         let mut copied_catalog = Vec::new();
         let mut source_ids = Vec::new();
-        for (index, plan) in selected.iter().enumerate() {
+        for (index, (plan, replacements)) in selected.iter().enumerate() {
             progress(index + 1, total);
-            let result = if copy {
-                copy_transfers(self.fs.as_ref(), &plan.pairs)
-            } else {
-                move_transfers(self.fs.as_ref(), &plan.pairs)
-            };
+            let result = (|| {
+                let first_recycled = recycled.len();
+                for replacement in replacements {
+                    replacement.check()?;
+                    let Some(receipt) = self.fs.recycle_overwrite(&replacement.path)? else {
+                        let originals = recycled.split_off(first_recycled);
+                        self.restore_overwrites(&originals)?;
+                        return Ok(None);
+                    };
+                    recycled.push(receipt);
+                }
+                if copy {
+                    copy_transfers(self.fs.as_ref(), &plan.pairs).map(Some)
+                } else {
+                    move_transfers(self.fs.as_ref(), &plan.pairs).map(Some)
+                }
+            })();
             match result {
-                Ok(done) => {
-                    if copy {
-                        copied_transfers.extend(done);
-                    } else {
-                        applied.extend(done);
+                Ok(None) => {
+                    skipped += 1;
+                    skipped_no_bin += 1;
+                }
+                Ok(Some(done)) => {
+                    applied.extend(done);
+                    overwritten += usize::from(!replacements.is_empty());
+                    for replacement in replacements {
+                        replaced_paths.push(replacement.path.to_string_lossy().into_owned());
+                        let physical = replacement.canonical.to_string_lossy();
+                        replaced_paths.push(physical.strip_prefix(r"\\?\").unwrap_or(&physical).to_owned());
+                        replaced_paths.push(physical.into_owned());
                     }
                     source_ids.push(plan.source.id);
                     if plan.source.id > 0 {
@@ -485,19 +537,16 @@ impl FileManager {
                     }
                 }
                 Err(error) => {
-                    let rollback = if copy {
-                        remove_created(
-                            self.fs.as_ref(),
-                            &copied_transfers.iter().map(|x| x.to.clone()).collect::<Vec<_>>(),
-                        )
-                    } else {
-                        rollback_moves(self.fs.as_ref(), &applied)
-                    };
-                    return Err(combine_error(error, rollback));
+                    return Err(self.transfer_error(error, copy, &applied, &recycled));
                 }
             }
         }
 
+        if source_ids.is_empty() {
+            let mut result = self.no_change_result(skipped, if copy { "Kopírovanie" } else { "Presun" });
+            add_no_bin_summary(&mut result.summary, skipped_no_bin);
+            return Ok(result);
+        }
         let count = source_ids.len();
         let noun = slovak_files(count);
         let past = if copy {
@@ -516,31 +565,34 @@ impl FileManager {
             "Presunutých"
         };
         let destination = folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy();
-        let summary = format!("{past} {count} {noun} do {destination}");
-        let recorded = self.writer.record_file_change(
-            if copy { "copy_files" } else { "move_files" },
-            &summary,
-            &moved_catalog,
-            &copied_catalog,
-            &[],
-        );
+        let mut summary = format!("{past} {count} {noun} do {destination}");
+        if overwritten > 0 {
+            summary.push_str(&format!(" · Prepísané: {overwritten}, originály sú v Koši"));
+        }
+        if overwrite && skipped > 0 {
+            summary.push_str(&format!(" · Preskočené: {skipped}"));
+        }
+        add_no_bin_summary(&mut summary, skipped_no_bin);
+        let recorded = if replaced_paths.is_empty() {
+            self.writer.record_file_change(
+                if copy { "copy_files" } else { "move_files" },
+                &summary,
+                &moved_catalog,
+                &copied_catalog,
+                &[],
+            )
+        } else {
+            self.writer.record_file_overwrite(copy, &summary, &moved_catalog, &copied_catalog, &replaced_paths)
+        };
         let (change_id, remapped_ids) = match recorded {
             Ok(v) => v,
             Err(error) => {
-                let rollback = if copy {
-                    remove_created(
-                        self.fs.as_ref(),
-                        &copied_transfers.iter().map(|x| x.to.clone()).collect::<Vec<_>>(),
-                    )
-                } else {
-                    rollback_moves(self.fs.as_ref(), &applied)
-                };
-                return Err(combine_error(error, rollback));
+                return Err(self.transfer_error(error, copy, &applied, &recycled));
             }
         };
         self.invalidate_plans(&selected, &folder);
         let mut affected_folder_paths = vec![folder.to_string_lossy().to_string()];
-        for plan in &selected {
+        for (plan, _) in &selected {
             if let Some(parent) = plan.source.path.parent() {
                 let path = parent.to_string_lossy().to_string();
                 if !affected_folder_paths
@@ -628,9 +680,27 @@ impl FileManager {
         Err("Nenašlo sa voľné číslo pre názov súboru".into())
     }
 
-    fn invalidate_plans(&self, plans: &[Plan], folder: &Path) {
+    fn transfer_error(&self, error: String, copy: bool, applied: &[Transfer], recycled: &[OverwriteRecycle]) -> String {
+        let rollback = if copy {
+            remove_created(self.fs.as_ref(), &applied.iter().map(|pair| pair.to.clone()).collect::<Vec<_>>())
+        } else {
+            rollback_moves(self.fs.as_ref(), applied)
+        };
+        let error = combine_error(error, rollback);
+        combine_error(error, self.restore_overwrites(recycled))
+    }
+
+    fn restore_overwrites(&self, recycled: &[OverwriteRecycle]) -> Result<(), String> {
+        let errors = recycled.iter().rev()
+            .filter_map(|item| self.fs.restore_overwrite(item).err()
+                .map(|error| format!("{}: {error}", item.original.display())))
+            .collect::<Vec<_>>();
+        if errors.is_empty() { Ok(()) } else { Err(errors.join(" · ")) }
+    }
+
+    fn invalidate_plans(&self, plans: &[(Plan, Vec<OverwriteTarget>)], folder: &Path) {
         let _ = self.listing.invalidate_path(&folder.to_string_lossy());
-        for plan in plans {
+        for (plan, _) in plans {
             if let Some(parent) = plan.source.path.parent() {
                 let _ = self.listing.invalidate_path(&parent.to_string_lossy());
             }
@@ -651,5 +721,11 @@ impl FileManager {
             affected_ids: Vec::new(),
             affected_folder_paths: Vec::new(),
         }
+    }
+}
+
+fn add_no_bin_summary(summary: &mut String, skipped: usize) {
+    if skipped > 0 {
+        summary.push_str(&format!(" · Na disku bez Koša sa neprepisuje ({skipped})"));
     }
 }

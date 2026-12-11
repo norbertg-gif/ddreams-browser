@@ -202,6 +202,190 @@ fn conflicts_skip_keep_both_and_overwrite_refusal() {
 }
 
 #[test]
+fn overwrite_move_recycles_target_and_both_sidecars_and_replaces_catalog_row() {
+    let root = temp();
+    let (disk, manager) = set_up(&root, None);
+    let target = root.join("dst");
+    seed_overwrite(&manager, &root, &target);
+    fs::write(root.join("src/a.xmp"), b"incoming xmp").unwrap();
+
+    let result = manager.move_files(&[1], target.to_str().unwrap(), ConflictPolicy::Overwrite, |_, _| {}).unwrap();
+    assert_eq!((result.changed_count, result.skipped_count), (1, 0));
+    assert!(result.summary.contains("Prepísané: 1, originály sú v Koši"));
+    assert!(!root.join("src/a.jpg").exists());
+    assert_eq!(fs::read(target.join("a.jpg")).unwrap(), b"abc");
+    assert_eq!(fs::read(target.join("a.xmp")).unwrap(), b"incoming xmp");
+    assert!(!target.join("a.jpg.xmp").exists());
+    assert_recycled_overwrite(&disk, &target);
+    assert_overwrite_catalog(&manager, &target, 1, "overwrite_move_files");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn overwrite_copy_keeps_source_and_allocates_a_new_catalog_id() {
+    let root = temp();
+    let (disk, manager) = set_up(&root, None);
+    let target = root.join("dst");
+    seed_overwrite(&manager, &root, &target);
+
+    let result = manager.copy_files(&[1], target.to_str().unwrap(), ConflictPolicy::Overwrite, |_, _| {}).unwrap();
+    assert_eq!(result.changed_count, 1);
+    let id = result.remapped_ids[0].new_id;
+    assert!(id > 2);
+    assert_eq!(fs::read(root.join("src/a.jpg")).unwrap(), b"abc");
+    assert_eq!(fs::read(target.join("a.jpg")).unwrap(), b"abc");
+    assert_recycled_overwrite(&disk, &target);
+    assert_overwrite_catalog(&manager, &target, id, "overwrite_copy_files");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn overwrite_skips_conflicts_without_bin_and_copies_free_names() {
+    let root = temp();
+    let (disk, manager) = set_up(&root, None);
+    let target = root.join("nobin");
+    fs::create_dir(&target).unwrap();
+    seed_overwrite(&manager, &root, &target);
+    let free = root.join("src/b.jpg");
+    fs::write(&free, b"free").unwrap();
+    manager.db.lock().unwrap().execute(
+        "INSERT INTO assets (id,folder_id,name,ext,ext_lower,is_listed,path) VALUES (3,2,'b.jpg','jpg','jpg',1,?1)",
+        [free.to_string_lossy()],
+    ).unwrap();
+
+    let result = manager.copy_files(&[1, 3], target.to_str().unwrap(), ConflictPolicy::Overwrite, |_, _| {}).unwrap();
+    assert_eq!((result.changed_count, result.skipped_count), (1, 1));
+    assert!(result.summary.contains("Na disku bez Koša sa neprepisuje (1)"));
+    assert_eq!(fs::read(target.join("a.jpg")).unwrap(), b"original");
+    assert_eq!(fs::read(target.join("a.xmp")).unwrap(), b"original xmp");
+    assert_eq!(fs::read(target.join("b.jpg")).unwrap(), b"free");
+    assert_eq!(fs::read_dir(&disk.recycle).unwrap().count(), 0);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn overwrite_move_failure_and_history_failure_restore_both_sides() {
+    for fail_catalog in [false, true] {
+        let root = temp();
+        let (disk, manager) = set_up(&root, None);
+        let target = root.join("dst");
+        seed_overwrite(&manager, &root, &target);
+        fs::write(root.join("src/a.xmp"), b"incoming xmp").unwrap();
+        if fail_catalog {
+            fail_history(&manager.db);
+        } else {
+            // Three recycled originals, one successful move, then a failing XMP move.
+            disk.fail_move.store(4, Ordering::SeqCst);
+        }
+
+        assert!(manager.move_files(&[1], target.to_str().unwrap(), ConflictPolicy::Overwrite, |_, _| {}).is_err());
+        assert_eq!(fs::read(root.join("src/a.jpg")).unwrap(), b"abc");
+        assert_eq!(fs::read(root.join("src/a.xmp")).unwrap(), b"incoming xmp");
+        assert_eq!(fs::read(target.join("a.jpg")).unwrap(), b"original");
+        assert_eq!(fs::read(target.join("a.xmp")).unwrap(), b"original xmp");
+        assert_eq!(fs::read(target.join("a.jpg.xmp")).unwrap(), b"original full xmp");
+        assert_eq!(fs::read_dir(&disk.recycle).unwrap().count(), 0);
+        let db = manager.db.lock().unwrap();
+        let old_path: String = db.query_row("SELECT path FROM assets WHERE id=2", [], |row| row.get(0)).unwrap();
+        assert_eq!(Path::new(&old_path), target.join("a.jpg"));
+        assert_eq!(db.query_row("SELECT count(*) FROM ddreams_changes", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn overwrite_restores_already_recycled_files_if_bin_refuses_a_sidecar() {
+    let root = temp();
+    let (disk, manager) = set_up(&root, None);
+    let target = root.join("dst");
+    seed_overwrite(&manager, &root, &target);
+    disk.late_no_bin.lock().unwrap().insert(target.join("a.xmp"));
+    let result = manager.copy_files(&[1], target.to_str().unwrap(), ConflictPolicy::Overwrite, |_, _| {}).unwrap();
+    assert_eq!((result.changed_count, result.skipped_count), (0, 1));
+    assert!(result.summary.contains("Na disku bez Koša sa neprepisuje (1)"));
+    assert_eq!(fs::read(target.join("a.jpg")).unwrap(), b"original");
+    assert_eq!(fs::read(target.join("a.xmp")).unwrap(), b"original xmp");
+    assert_eq!(fs::read_dir(&disk.recycle).unwrap().count(), 0);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn overwrite_cross_volume_verification_failure_removes_copy_and_restores_original() {
+    let root = temp();
+    let (disk, manager) = set_up(&root, Some(false));
+    let target = root.join("dst");
+    seed_overwrite(&manager, &root, &target);
+    disk.failed_metadata.lock().unwrap().insert(target.join("a.jpg"));
+    let error = manager.move_files(&[1], target.to_str().unwrap(), ConflictPolicy::Overwrite, |_, _| {}).unwrap_err();
+    assert!(error.contains("simulated metadata failure"));
+    assert_eq!(fs::read(root.join("src/a.jpg")).unwrap(), b"abc");
+    assert_eq!(fs::read(target.join("a.jpg")).unwrap(), b"original");
+    assert_eq!(fs::read(target.join("a.xmp")).unwrap(), b"original xmp");
+    assert_eq!(fs::read_dir(&disk.recycle).unwrap().count(), 0);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn overwrite_skips_same_canonical_file_and_shared_target_xmp() {
+    let root = temp();
+    let (disk, manager) = set_up(&root, None);
+    let target = root.join("dst");
+    seed_overwrite(&manager, &root, &target);
+    fs::write(target.join("a.nef"), b"other photo").unwrap();
+    for destination in [root.join("dst/../src"), target.clone()] {
+        let result = manager.copy_files(&[1], destination.to_str().unwrap(), ConflictPolicy::Overwrite, |_, _| {}).unwrap();
+        assert_eq!((result.changed_count, result.skipped_count), (0, 1));
+    }
+    assert_eq!(fs::read(root.join("src/a.jpg")).unwrap(), b"abc");
+    assert_eq!(fs::read(target.join("a.jpg")).unwrap(), b"original");
+    assert_eq!(fs::read(target.join("a.xmp")).unwrap(), b"original xmp");
+    assert_eq!(fs::read_dir(&disk.recycle).unwrap().count(), 0);
+    let _ = fs::remove_dir_all(root);
+}
+
+fn seed_overwrite(manager: &FileManager, root: &Path, target: &Path) {
+    seed_asset_path(&manager.db, root);
+    fs::write(target.join("a.jpg"), b"original").unwrap();
+    fs::write(target.join("a.xmp"), b"original xmp").unwrap();
+    fs::write(target.join("a.jpg.xmp"), b"original full xmp").unwrap();
+    let db = manager.db.lock().unwrap();
+    db.execute(
+        "INSERT INTO assets (id,folder_id,name,ext,ext_lower,is_listed,path) VALUES (2,3,'a.jpg','jpg','jpg',1,?1)",
+        [target.join("a.jpg").to_string_lossy()],
+    ).unwrap();
+    db.execute("INSERT INTO asset_categories VALUES(2,1)", []).unwrap();
+    db.execute("INSERT INTO asset_keywords VALUES(2,1)", []).unwrap();
+}
+
+fn assert_recycled_overwrite(disk: &TestFs, target: &Path) {
+    for (name, bytes) in [
+        ("a.jpg", b"original".as_slice()),
+        ("a.xmp", b"original xmp".as_slice()),
+        ("a.jpg.xmp", b"original full xmp".as_slice()),
+    ] {
+        assert_eq!(fs::read(disk.recycled_item(&target.join(name)).unwrap()).unwrap(), bytes);
+    }
+}
+
+fn assert_overwrite_catalog(manager: &FileManager, target: &Path, new_id: i64, action: &str) {
+    let db = manager.db.lock().unwrap();
+    let ids = db.prepare("SELECT id FROM assets WHERE path=?1").unwrap()
+        .query_map([target.join("a.jpg").to_string_lossy()], |row| row.get::<_, i64>(0)).unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+    assert_eq!(ids, vec![new_id]);
+    for (table, column) in [("assets", "id"), ("asset_categories", "asset_id"), ("asset_keywords", "asset_id")] {
+        assert_eq!(db.query_row(&format!("SELECT count(*) FROM {table} WHERE {column}=2"), [],
+            |row| row.get::<_, i64>(0)).unwrap(), 0);
+    }
+    let history = db.query_row("SELECT action,summary FROM ddreams_changes", [], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }).unwrap();
+    assert_eq!(history.0, action);
+    assert!(history.1.contains("nedá vrátiť späť"));
+    assert_eq!(db.query_row("SELECT count(*) FROM ddreams_changes", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+}
+
+#[test]
 fn conflict_details_pair_disk_files_and_limit_results() {
     let root = temp();
     let (_, manager) = set_up(&root, None);

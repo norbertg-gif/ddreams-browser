@@ -218,6 +218,9 @@ impl FileManager {
         suggestions_only: bool,
         progress: impl FnMut(usize, usize),
     ) -> Result<Outcome, String> {
+        if policy == ConflictPolicy::Overwrite {
+            return Err("V karanténe sa súbory nedajú prepisovať.".into());
+        }
         self.writable()?;
         validate_roots(settings.incoming(), settings.quarantine())?;
         let target = settings.quarantine();

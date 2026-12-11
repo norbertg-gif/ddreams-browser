@@ -416,7 +416,15 @@ export function WindowDialogs({
               >
                 Ponechať oba (pridať číslo)
               </button>
-              <button onClick={() => setFileConflict(null)}>Zrušiť</button>
+              <button
+                onClick={() => {
+                  setFileConflict(null);
+                  void runFileOperation(fileConflict, "overwrite");
+                }}
+              >
+                Prepísať (originál do Koša)
+              </button>
+              <button autoFocus onClick={() => setFileConflict(null)}>Zrušiť</button>
             </footer>
           </section>
         </div>

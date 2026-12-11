@@ -1,6 +1,6 @@
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, types::Value as SqlValue};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use super::history::{iso_now, mark_catalog_modified, record_change};
@@ -471,7 +471,20 @@ impl CatalogWriter {
         copied: &[FileCatalogCopy],
         created_folders: &[String],
     ) -> Result<(Option<i64>, Vec<AssetIdRemap>), String> {
-        self.record_file_transfer(action, summary, moved, copied, created_folders, None)
+        self.record_file_transfer(action, summary, moved, copied, created_folders, None, &[])
+    }
+
+    pub(crate) fn record_file_overwrite(
+        &self,
+        copy: bool,
+        summary: &str,
+        moved: &[FileCatalogMove],
+        copied: &[FileCatalogCopy],
+        replaced_paths: &[String],
+    ) -> Result<(Option<i64>, Vec<AssetIdRemap>), String> {
+        let action = if copy { "overwrite_copy_files" } else { "overwrite_move_files" };
+        let history = format!("{summary} · V aplikácii sa nedá vrátiť späť");
+        self.record_file_transfer(action, &history, moved, copied, &[], None, replaced_paths)
     }
 
     pub(crate) fn record_quarantine_move(
@@ -493,6 +506,7 @@ impl CatalogWriter {
             &[],
             &[],
             Some((source, entering)),
+            &[],
         )
         .map(|r| r.0)
     }
@@ -505,16 +519,43 @@ impl CatalogWriter {
         copied: &[FileCatalogCopy],
         created_folders: &[String],
         quarantine: Option<(&str, bool)>,
+        replaced_paths: &[String],
     ) -> Result<(Option<i64>, Vec<AssetIdRemap>), String> {
         self.require_write()?;
         let mut connection = self.db.lock().map_err(|_| "catalog lock poisoned")?;
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
+        let replaced_ids = if replaced_paths.is_empty() {
+            Vec::new()
+        } else {
+            let paths = replaced_paths.iter().map(|path| normalize_fs_path(path)).collect::<HashSet<_>>();
+            let mut query = tx.prepare("SELECT id,path FROM assets WHERE path IS NOT NULL")
+                .map_err(|e| e.to_string())?;
+            let rows = query.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?;
+            let mut ids = Vec::new();
+            for row in rows {
+                let (id, path) = row.map_err(|e| e.to_string())?;
+                if paths.contains(&normalize_fs_path(&path)) {
+                    ids.push(id);
+                }
+            }
+            ids
+        };
+        if !replaced_ids.is_empty() {
+            let incoming_ids = moved.iter().map(|item| item.asset_id)
+                .chain(copied.iter().map(|item| item.source_asset_id))
+                .collect::<HashSet<_>>();
+            if replaced_ids.iter().any(|id| incoming_ids.contains(id)) {
+                return Err("Pôvodný a prichádzajúci súbor majú rovnaký záznam v katalógu".into());
+            }
+            remove_asset_rows(&tx, &replaced_ids, true)?;
+        }
         let mut paths = load_folder_paths(&tx)?;
         let mut roots = load_folder_roots(&tx)?;
         let mut remapped = Vec::new();
-        let regular_move = action == "move_files"
+        let regular_move = matches!(action, "move_files" | "overwrite_move_files")
             && crate::schema::has_asset_column(&tx, "quarantined_at").map_err(|e| e.to_string())?;
         for item in moved {
             if let Some((source, _)) = quarantine {
@@ -614,7 +655,7 @@ impl CatalogWriter {
         }
         let change_id = record_change(&tx, action, summary)?;
         tx.commit().map_err(|e| e.to_string())?;
-        if !remapped.is_empty() {
+        if !remapped.is_empty() || !replaced_ids.is_empty() {
             self.notify_labels_changed(&["category", "keyword"]);
         }
         Ok((change_id, remapped))

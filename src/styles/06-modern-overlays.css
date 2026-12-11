@@ -78,6 +78,9 @@
 .file-op-dialog.conflict-dialog {
   width: min(760px, 94vw);
 }
+.conflict-dialog > footer {
+  flex-wrap: wrap;
+}
 .conflict-row {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

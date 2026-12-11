@@ -556,3 +556,16 @@ fn startup_quarantine_review_deletes_only_previously_reviewed_unchanged_expired_
     assert_eq!(fs::read(root.join("dst/5.jpg")).unwrap(), b"replacement");
     fs::remove_dir_all(root).unwrap();
 }
+#[test]
+fn quarantine_rejects_overwrite_without_touching_files() {
+    let root = temp();
+    let (disk, manager, settings) = quarantine_fixture(&root);
+    let error = manager.move_to_quarantine(
+        &[1], &settings, &crate::formats::FormatTable::load_selected(None),
+        ConflictPolicy::Overwrite, false, |_, _| {},
+    ).err().expect("quarantine must refuse overwrite");
+    assert!(error.contains("V karanténe"));
+    assert_eq!(fs::read(root.join("src/a.jpg")).unwrap(), b"abc");
+    assert_eq!(fs::read_dir(&disk.recycle).unwrap().count(), 0);
+    let _ = fs::remove_dir_all(root);
+}
